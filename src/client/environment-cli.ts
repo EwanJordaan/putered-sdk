@@ -1,6 +1,3 @@
-import { clientFromEnv, parseCliFlags, withSignalAbort } from "./cli-helpers.js";
-import { persistenceSchema } from "../persistence-contract.js";
-
 export const environmentUsage = `Usage: putered environments create [--template <preset-id|general>] [--network internet|disabled] [--persistence full|workspace|workspace-and-dependencies|none|custom] [--include <guest-path>] [--exclude <guest-path>] [--json]
        putered environments exec <id> [--json] -- <quoted shell command>
        putered environments describe <id>
@@ -8,7 +5,8 @@ Defaults: persistence and network come from putered.config.json. Custom paths ar
 
 export async function runEnvironmentCli(args: string[]) {
   if (args.includes("--help") || args[0] === "help") { console.log(environmentUsage); return; }
-  if (["exec", "describe"].includes(args[0])) {
+  const { clientFromEnv, parseCliFlags, withSignalAbort } = await import("./cli-helpers.js");
+  if (args[0] === "exec" || args[0] === "describe") {
     const [action, id, ...rest] = args;
     if (!id) throw new Error(environmentUsage);
     if (action === "describe") {
@@ -30,6 +28,7 @@ export async function runEnvironmentCli(args: string[]) {
     return;
   }
   if (args[0] !== "create") throw new Error(environmentUsage);
+  const { persistenceSchema } = await import("../tool-contract.js");
   const { flags, booleans } = parseCliFlags(args.slice(1), {
     valueFlags: ["--template", "--persistence", "--network"],
     repeatableFlags: ["--include", "--exclude"],
@@ -43,7 +42,7 @@ export async function runEnvironmentCli(args: string[]) {
   if ((include.length || exclude.length) && mode !== "custom") throw new Error("--include/--exclude require --persistence custom.");
   const persistence = mode === undefined ? undefined : persistenceSchema.parse(mode === "custom" ? { mode, include, exclude } : mode);
   const network = flags.get("--network")?.[0];
-  if (network !== undefined && !["internet", "disabled"].includes(network)) throw new Error("--network must be internet or disabled.");
+  if (network !== undefined && network !== "internet" && network !== "disabled") throw new Error("--network must be internet or disabled.");
   const environment = await clientFromEnv().environments.create({ template: flags.get("--template")?.[0] ?? "general", persistence, settings: {
     ...(network === undefined ? {} : { network: { mode: network as "internet" | "disabled" } }) } });
   const record = environment.describe();

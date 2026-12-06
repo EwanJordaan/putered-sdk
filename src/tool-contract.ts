@@ -3,18 +3,30 @@ import { createHash } from "node:crypto";
 import { canonical, validName } from "./tool-definition.js";
 import { assetReferenceSchema } from "./asset-contract.js";
 import { presetIdSchema } from "./preset-contract.js";
-import { persistenceSchema } from "./persistence-contract.js";
 import { internetPolicySchema } from "./network-policy.js";
 import { environmentVariablesSchema, outboundPolicySchema, outboundPolicyWriteSchema } from "./outbound-policy.js";
 
 const name = z.string().refine(validName);
+const guestPath = z.string().min(1).max(4096).refine(path =>
+  path.startsWith("/") && !/[\\\x00-\x1f\x7f*?\[\]]/.test(path) &&
+  !path.split("/").some(part => part === "." || part === "..") && !path.includes("//"),
+  "Persistence paths must be absolute guest paths without traversal or glob patterns.")
+  .transform(path => path.length > 1 ? path.replace(/\/$/, "") : path);
+export const persistenceSchema = z.union([
+  z.enum(["workspace", "workspace-and-dependencies", "full", "none"]),
+  z.strictObject({ mode: z.literal("custom"), include: z.array(guestPath).min(1).max(128),
+    exclude: z.array(guestPath).max(128).optional() }),
+]);
+export type Persistence = z.infer<typeof persistenceSchema>;
+export const samePersistence = (a: Persistence, b: Persistence) => JSON.stringify(a) === JSON.stringify(b);
+
+export const uuidSchema = z.string().uuid();
 export const resourcesSchema = z.strictObject({
   cpu: z.number().min(0.25).max(8).multipleOf(0.25).optional(),
   memoryMiB: z.number().int().min(256).max(8192).multipleOf(256).optional(),
 });
-export const resourceOverridesSchema = resourcesSchema;
 const schema = z.record(z.string(), z.unknown());
-export const manifestSchema = z.strictObject({
+const manifestSchema = z.strictObject({
   name,
   version: z.string().min(1).max(64),
   execution: z.strictObject({ backend: z.enum(["v8", "native"]) }),
@@ -26,27 +38,18 @@ export const manifestSchema = z.strictObject({
   })).refine(tools => Object.keys(tools).length > 0 && Object.keys(tools).length <= 32),
 }).refine(value => !value.assets || value.execution.backend === "native", "Binary assets require native execution.");
 export const artifactSchema = z.strictObject({
-  format: z.literal(1),
-  target: z.literal("node22"),
-  manifest: manifestSchema,
+  format: z.literal(1), target: z.literal("node22"), manifest: manifestSchema,
   code: z.string().min(1).max(2 * 1024 * 1024),
 });
 export type ToolArtifact = z.infer<typeof artifactSchema>;
 export const toolIdSchema = z.string().regex(/^tool_[a-f0-9]{64}$/);
-export const storedToolSchema = z.strictObject({
-  id: toolIdSchema,
-  visibility: z.literal("private"),
-  manifest: manifestSchema,
-});
+export const storedToolSchema = z.strictObject({ id: toolIdSchema, visibility: z.literal("private"), manifest: manifestSchema });
 export type StoredTool = z.infer<typeof storedToolSchema>;
 export const toolOptionsSchema = z.strictObject({ visibility: z.literal("private").optional() });
 export const environmentSettingsSchema = z.strictObject({
   git: z.boolean().optional(),
   execution: z.strictObject({ mode: z.enum(["auto", "isolate-only", "native-only"]), allowSudo: z.boolean().optional() }).optional(),
-  network: z.discriminatedUnion("mode", [
-    z.strictObject({ mode: z.literal("disabled") }),
-    internetPolicySchema,
-  ]).optional(),
+  network: z.discriminatedUnion("mode", [z.strictObject({ mode: z.literal("disabled") }), internetPolicySchema]).optional(),
   timeoutMs: z.number().int().min(1).max(300000).optional(),
   resources: resourcesSchema.optional(),
 });
@@ -80,30 +83,33 @@ export const callOptionsSchema = z.strictObject({
   wait: z.literal(true).optional(),
   timeoutMs: z.number().int().min(1).max(300000).optional(),
   queueTimeoutMs: z.number().int().min(1).max(300000).optional(),
-  resources: resourceOverridesSchema.optional(),
+  resources: resourcesSchema.optional(),
 });
+export const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 export const runCommandSchema = z.strictObject({
   program: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
-  args: z.array(z.string().refine(value => !value.includes("\0"), "Arguments must not contain NUL."))
-    .max(4096).default([]),
+  args: z.array(z.string().refine(value => !value.includes("\0"), "Arguments must not contain NUL.")).max(4096).default([]),
   cwd: z.string().min(1).refine(value => !value.includes("\0") &&
     (value === "/workspace" || value.startsWith("/workspace/")) && !value.split("/").includes(".."),
     "Working directory must stay inside /workspace.").optional(),
-  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().refine(value => !value.includes("\0"))).optional(),
+  env: environmentVariablesSchema.optional(),
   stdinBase64: z.string().max(87384).refine(value => value.length % 4 === 0 &&
-    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value) &&
     Buffer.from(value, "base64").toString("base64") === value, "stdinBase64 must be canonical base64.").optional(),
   stdinOpen: z.literal(true).optional(),
   sudo: z.boolean().optional(),
 }).superRefine((value, context) => {
-  if (Buffer.byteLength(JSON.stringify({ program: value.program, args: value.args }), "utf8") > 65536)
+  const argsBytes = Buffer.byteLength(JSON.stringify(value.args), "utf8");
+  if (argsBytes + Buffer.byteLength(value.program, "utf8") + 24 > 65536 &&
+      Buffer.byteLength(JSON.stringify({ program: value.program, args: value.args }), "utf8") > 65536)
     context.addIssue({ code: "custom", message: "Program and arguments exceed 64 KiB." });
-  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 256 * 1024)
+  const roughTotal = argsBytes + (value.stdinBase64?.length ?? 0) + (value.cwd?.length ?? 0) * 6 + 128;
+  if ((value.env || roughTotal > 256 * 1024) && Buffer.byteLength(JSON.stringify(value), "utf8") > 256 * 1024)
     context.addIssue({ code: "custom", message: "Command input exceeds 256 KiB." });
-  if (value.env && Buffer.byteLength(JSON.stringify(value.env), "utf8") > 64 * 1024)
-    context.addIssue({ code: "custom", message: "Command environment exceeds 64 KiB." });
-  if (value.stdinBase64 && Buffer.from(value.stdinBase64, "base64").byteLength > 64 * 1024)
-    context.addIssue({ code: "custom", message: "Command stdin exceeds 64 KiB." });
+  if (value.stdinBase64) {
+    const pad = value.stdinBase64.endsWith("==") ? 2 : value.stdinBase64.endsWith("=") ? 1 : 0;
+    if ((value.stdinBase64.length * 3) / 4 - pad > 64 * 1024)
+      context.addIssue({ code: "custom", message: "Command stdin exceeds 64 KiB." });
+  }
   if (value.stdinBase64 !== undefined && value.stdinOpen)
     context.addIssue({ code: "custom", message: "Static stdin and open stdin are mutually exclusive." });
 });

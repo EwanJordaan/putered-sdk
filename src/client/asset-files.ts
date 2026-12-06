@@ -22,6 +22,7 @@ export async function scanAsset(source: string, platform: AssetPlatform, entrypo
     if (error instanceof PuteredError) throw error;
     throw new PuteredError("Could not read asset source.", "INVALID_INPUT", { cause: error });
   }
+  const entrypointPaths = new Set(Object.values(entrypoints));
   async function visit(path: string, name: string) {
     cancelled(signal);
     if (name && !safeAssetPath(name)) throw new PuteredError("Unsupported asset path.", "INVALID_INPUT");
@@ -41,7 +42,7 @@ export async function scanAsset(source: string, platform: AssetPlatform, entrypo
     try { for await (const chunk of handle.createReadStream({ signal, autoClose: false })) digest.update(chunk); }
     finally { await handle.close(); }
     const file = { path: name, bytes: info.size, sha256: digest.digest("hex"),
-      executable: !!(info.mode & 0o111) || Object.values(entrypoints).includes(name) };
+      executable: !!(info.mode & 0o111) || entrypointPaths.has(name) };
     files.push(file); paths.set(file.sha256, path);
   }
   try {

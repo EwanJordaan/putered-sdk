@@ -1,5 +1,4 @@
-import { type Preset } from "./sdk.js";
-import { clientFromEnv, parseCliFlags, withSignalAbort } from "./cli-helpers.js";
+import type { Preset } from "../preset-contract.js";
 
 export const presetUsage = `Usage:
   putered presets upload <image.oci.tar> --name <name> [--json]
@@ -24,6 +23,7 @@ export async function runPresetCli(args: string[]) {
   if (args.includes("--help") || args[0] === "help") { console.log(presetUsage); return; }
   const [action, ...rest] = args;
   if (!["upload", "capture", "list", "inspect", "download"].includes(action)) throw new Error(presetUsage);
+  const { clientFromEnv, parseCliFlags, withSignalAbort } = await import("./cli-helpers.js");
   const { positional, flags, booleans } = parseCliFlags(rest, {
     valueFlags: action === "upload" ? ["--name"] : action === "capture" ? ["--name", "--mode"] : action === "download" ? ["--output"] : [],
     repeatableFlags: action === "capture" ? ["--workspace", "--home"] : [],
@@ -33,7 +33,7 @@ export async function runPresetCli(args: string[]) {
   const json = booleans.has("--json");
   if (positional.length !== (action === "list" ? 0 : 1)) throw new Error(presetUsage);
   const name = flags.get("--name")?.[0], destination = flags.get("--output")?.[0];
-  if (["upload", "capture"].includes(action) && !name) throw new Error("--name is required.");
+  if ((action === "upload" || action === "capture") && !name) throw new Error("--name is required.");
   if (action === "download" && !destination) throw new Error("--output is required.");
   const mode = flags.get("--mode")?.[0] ?? "complete";
   if (mode !== "complete" && mode !== "state") throw new Error("--mode must be complete or state.");

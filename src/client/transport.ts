@@ -1,16 +1,25 @@
 import { createRequire } from "node:module";
 import { z } from "zod";
 import { MAX_BYTES, encodeJson } from "../json.js";
-import { ERROR_CODES, PuteredError, codeForStatus, type ErrorCode } from "../errors.js";
+import { ERROR_CODES, PuteredError, codeForStatus } from "../errors.js";
 const { version: sdkVersion } = createRequire(import.meta.url)("../../package.json") as { version: string };
 
 const HOSTED_COMPUTE_BASE_URL = "https://putered.com/api/compute";
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const wireErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
+const errorCodeSchema = z.enum(ERROR_CODES);
 
 export class Transport {
   private readonly commandPaths = new Map<string, string>();
-  get accountApi() { return this.apiKey.startsWith('pk_live_'); }
-  constructor(private readonly apiKey: string,
-    private readonly fetcher: typeof fetch) {}
+  private readonly baseHeaders: Record<string, string>;
+  private readonly jsonHeaders: Record<string, string>;
+  private readonly octetHeaders: Record<string, string>;
+  get accountApi() { return this.apiKey.startsWith("pk_live_"); }
+  constructor(private readonly apiKey: string, private readonly fetcher: typeof fetch) {
+    this.baseHeaders = { "X-Putered-SDK-Version": sdkVersion, Authorization: `Bearer ${apiKey}` };
+    this.jsonHeaders = { "Content-Type": "application/json", ...this.baseHeaders };
+    this.octetHeaders = { "Content-Type": "application/octet-stream", ...this.baseHeaders };
+  }
   rememberCommandPath(environmentId: string, commandId: string, path: string): void {
     const key = `${environmentId}:${commandId}`;
     this.commandPaths.delete(key);
@@ -18,37 +27,39 @@ export class Transport {
     if (this.commandPaths.size > 256) this.commandPaths.delete(this.commandPaths.keys().next().value!);
   }
   commandPath(environmentId: string, commandId: string): string {
-    const known = this.commandPaths.get(`${environmentId}:${commandId}`);
-    if (known) return known;
-    return `/execution-jobs/${commandId}`;
+    return this.commandPaths.get(`${environmentId}:${commandId}`) ?? `/execution-jobs/${commandId}`;
   }
   async request<S extends z.ZodType>(path: string, method: string, schema: S,
     input?: unknown, signal?: AbortSignal, bytes?: Uint8Array): Promise<z.output<S>> {
-    const body = bytes ? new Uint8Array(bytes).buffer : input === undefined ? undefined : encodeJson(input);
+    const body = bytes
+      ? (bytes.buffer instanceof ArrayBuffer
+          ? (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+              ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
+          : new Uint8Array(bytes).buffer)
+      : input === undefined ? undefined : encodeJson(input);
     return this.parse(await this.send(path, {
-      method, signal,
-      headers: { "Content-Type": bytes ? "application/octet-stream" : "application/json" },
+      method, signal, headers: bytes ? { ...this.octetHeaders } : { ...this.jsonHeaders },
       ...(body === undefined ? {} : { body }),
     }), schema, signal);
   }
   async upload<S extends z.ZodType>(path: string, schema: S, body: AsyncIterable<Uint8Array>,
     contentType: string, contentLength: number, signal?: AbortSignal): Promise<z.output<S>> {
     return this.parse(await this.send(path, {
-      method: "POST", signal, headers: { "Content-Type": contentType, "Content-Length": String(contentLength) },
+      method: "POST", signal, headers: { "Content-Type": contentType, "Content-Length": String(contentLength), ...this.baseHeaders },
       body: body as unknown as BodyInit, duplex: "half",
     } as RequestInit), schema, signal);
   }
   async download(path: string, signal?: AbortSignal): Promise<Response> {
-    const response = await this.send(path, { method: "GET", signal });
+    const response = await this.send(path, { method: "GET", signal, headers: { ...this.baseHeaders } });
     if (!response.ok) await this.parse(response, z.unknown(), signal);
     return response;
   }
   private async send(path: string, init: RequestInit): Promise<Response> {
     let response: Response;
-    try { response = await this.fetcher(`${HOSTED_COMPUTE_BASE_URL}/v1${path}`, {
-      ...init, redirect: "manual",
-      headers: { ...init.headers, "X-Putered-SDK-Version": sdkVersion, Authorization: `Bearer ${this.apiKey}` },
-    }); } catch (error) {
+    try {
+      init.redirect = "manual";
+      response = await this.fetcher(`${HOSTED_COMPUTE_BASE_URL}/v1${path}`, init);
+    } catch (error) {
       throw new PuteredError(init.signal?.aborted ? "Request cancelled; execution may have partial side effects." : "Could not reach Putered; do not retry execution blindly.",
         init.signal?.aborted ? "CANCELLED" : "NETWORK_ERROR", { cause: error });
     }
@@ -63,11 +74,11 @@ export class Transport {
     if (!reader) throw new PuteredError(`Empty Putered response (HTTP ${response.status}).`, response.ok ? "PROTOCOL_ERROR" : codeForStatus(response.status),
       response.ok ? {} : { status: response.status });
     const chunks: Uint8Array[] = [];
-    let size = 0;
+    let size = 0, done = false;
     try {
       for (;;) {
         const next = await reader.read();
-        if (next.done) break;
+        if (next.done) { done = true; break; }
         size += next.value.byteLength;
         // A valid byte can require six JSON escape bytes plus base64/text copies.
         if (size > MAX_BYTES * 8) throw new PuteredError("Putered response exceeds limit.", "PAYLOAD_TOO_LARGE");
@@ -77,26 +88,20 @@ export class Transport {
       if (error instanceof PuteredError) throw error;
       throw new PuteredError(signal?.aborted ? "Request cancelled." : "Could not read the Putered response.",
         signal?.aborted ? "CANCELLED" : "NETWORK_ERROR", { cause: error });
-    } finally { await reader.cancel().catch(() => undefined); }
+    } finally { if (!done) await reader.cancel().catch(() => undefined); }
     let value: unknown;
-    try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))); }
+    try { value = JSON.parse(utf8Decoder.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size))); }
     catch (error) { throw new PuteredError(`Invalid JSON response from Putered (HTTP ${response.status}); execution was not retried.`,
       response.ok ? "PROTOCOL_ERROR" : codeForStatus(response.status), { cause: error, ...(response.ok ? {} : { status: response.status }) }); }
     if (!response.ok) throw parseWireError(value, "Putered request failed.", response.status);
-    try { return await schema.parseAsync(value); }
+    try { return schema.parse(value); }
     catch (error) { throw new PuteredError("Putered response does not match its contract.", "PROTOCOL_ERROR", { cause: error }); }
   }
 }
 
-const wireErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
-const errorCodeSchema = z.enum(ERROR_CODES);
-
-export function parseWireError(value: unknown, fallbackMessage: string, status?: number, fallbackCode?: ErrorCode): PuteredError {
+export function parseWireError(value: unknown, fallbackMessage: string, status?: number): PuteredError {
   const parsed = wireErrorSchema.safeParse(value);
   const parsedCode = parsed.success && parsed.data.code ? errorCodeSchema.safeParse(parsed.data.code) : undefined;
-  const code = parsedCode?.success ? parsedCode.data
-    : status === undefined ? (fallbackCode ?? "EXECUTION_FAILED") : codeForStatus(status);
-  return new PuteredError(parsed.success ? parsed.data.error : fallbackMessage, code,
-    status === undefined ? {} : { status });
+  const code = parsedCode?.success ? parsedCode.data : status === undefined ? "EXECUTION_FAILED" : codeForStatus(status);
+  return new PuteredError(parsed.success ? parsed.data.error : fallbackMessage, code, status === undefined ? {} : { status });
 }
-

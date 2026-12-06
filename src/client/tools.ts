@@ -3,11 +3,10 @@ import { artifactId, toolIdSchema, toolOptionsSchema, type EnvironmentRecord, ty
 import { canonical, freezeRecord, jsonValue, type DeepReadonly, type Json, type ToolMap, type ToolPlugin } from "../tool-definition.js";
 import { packageOf } from "../tool-artifact.js";
 import { PuteredError } from "../errors.js";
-import { cachedToolSchema } from "../tool-validation.js";
 import type { Transport } from "./transport.js";
-import { callOptions, inputContract, mergeResources, type CallOptions } from "./input-contract.js";
-import { storedToolResponseSchema, toolCallResponseSchema } from "./responses.js";
+import { executionCallOptions, inputContract, storedToolResponseSchema, toolCallResponseSchema, type CallOptions } from "./input-contract.js";
 
+const toolListSchema = z.array(storedToolResponseSchema);
 declare const toolTypes: unique symbol;
 export interface ToolReference<T extends ToolMap | null = null> {
   readonly id: string;
@@ -20,8 +19,7 @@ export interface ToolUseOptions { visibility?: "private" }
 export class Tools {
   constructor(private readonly transport: Transport) {}
   async list(): Promise<ToolReference[]> {
-    const records = await this.transport.request("/tools", "GET", z.array(storedToolResponseSchema));
-    return records.map(record => freezeRecord({ ...record }) as ToolReference);
+    return (await this.transport.request("/tools", "GET", toolListSchema)).map(record => freezeRecord({ ...record }) as ToolReference);
   }
   use<T extends ToolMap>(plugin: ToolPlugin<T>, options?: ToolUseOptions): Promise<ToolReference<T>>;
   use<T extends ToolMap>(id: string, options: ToolUseOptions & { definition: ToolPlugin<T> }): Promise<ToolReference<T>>;
@@ -55,24 +53,22 @@ export class EnvironmentTools {
     if (!this.record.tools.includes(reference.id)) throw new PuteredError("Tool is not attached to this environment.", "POLICY_DENIED");
     if (!Object.hasOwn(reference.manifest.tools, name)) throw new PuteredError("Unknown tool.", "NOT_FOUND");
     const definition = reference.manifest.tools[name];
+    // Lazy-load Ajv only when custom tools are invoked to keep SDK cold imports fast.
+    const { cachedToolSchema } = await import("../tool-validation.js");
     const validateInput = cachedToolSchema(definition.inputSchema);
     const validateOutput = cachedToolSchema(definition.outputSchema);
     const value = jsonValue(input);
     if (!validateInput(value)) throw new PuteredError("Tool input does not match its schema.", "INVALID_INPUT");
-    const resources = mergeResources(this.configResources, this.record.settings.resources, options.resources);
-    const result = await this.transport.request(`/environments/${this.record.id}/tools/call`, "POST",
-      toolCallResponseSchema, {
-        id: reference.id, tool: name, input: value,
-        ...callOptions({ ...options, ...(Object.keys(resources).length ? { resources } : {}) }),
-      }, options.signal);
+    const result = await this.transport.request(`/environments/${this.record.id}/tools/call`, "POST", toolCallResponseSchema, {
+      id: reference.id, tool: name, input: value,
+      ...executionCallOptions(options, this.configResources, this.record.settings.resources),
+    }, options.signal);
     if (!Object.hasOwn(result, "output")) throw new PuteredError("Missing tool output.", "INVALID_OUTPUT");
     let output: Json;
     try { output = jsonValue(result.output); }
     catch (error) { throw new PuteredError("Tool output is not valid JSON.",
       error instanceof PuteredError && error.code === "PAYLOAD_TOO_LARGE" ? "PAYLOAD_TOO_LARGE" : "INVALID_OUTPUT", { cause: error }); }
-    if (!validateOutput(output))
-      throw new PuteredError("Tool output does not match its schema.", "INVALID_OUTPUT");
+    if (!validateOutput(output)) throw new PuteredError("Tool output does not match its schema.", "INVALID_OUTPUT");
     return { output };
   }
 }
-
