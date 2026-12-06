@@ -5,16 +5,16 @@ import { dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { capturePresetSchema, captureScope, presetIdSchema, presetNameSchema,
-  PRESET_MAX_BYTES, type Preset } from "../preset-contract.js";
-import { environmentSchema } from "../tool-contract.js";
+import { capturePresetSchema, presetIdSchema, presetNameSchema, PRESET_MAX_BYTES, type Preset } from "../preset-contract.js";
+import { environmentSchema, uuidSchema } from "../tool-contract.js";
 import { PuteredError } from "../errors.js";
 import type { Transport } from "./transport.js";
 import { readExactChunk } from "./asset-files.js";
-import { inputContract } from "./input-contract.js";
-import { presetResponseSchema } from "./responses.js";
+import { defined, inputContract, presetResponseSchema } from "./input-contract.js";
 
 const archiveType = "application/vnd.oci.image.layout.v1+tar";
+const presetListSchema = z.array(presetResponseSchema);
+const partAckSchema = z.object({ index: z.number().int().nonnegative(), bytes: z.number().int().positive(), sha256: z.string() });
 export interface PresetRequestOptions { signal?: AbortSignal; onOperation?: (id: string) => void }
 export interface PresetTransferOptions extends PresetRequestOptions {
   onProgress?: (progress: { completedBytes: number; totalBytes: number }) => void;
@@ -41,7 +41,7 @@ function verifyUploadedPreset(result: Preset, sha256: string, totalBytes: number
   return result;
 }
 const operationSchema = z.object({
-  id: z.string().uuid(),
+  id: uuidSchema,
   state: z.enum(["prepared", "uploading", "running", "ready", "failed", "unknown", "cancelled"]),
   result: presetResponseSchema.optional(),
   error: z.string().optional(),
@@ -57,7 +57,7 @@ async function waitOperation(transport: Transport, id: string, signal?: AbortSig
       if (!operation.result) throw new PuteredError("Missing ready image.", "PROTOCOL_ERROR");
       return operation.result;
     }
-    if (["failed", "unknown", "cancelled"].includes(operation.state)) {
+    if (operation.state === "failed" || operation.state === "unknown" || operation.state === "cancelled") {
       const message = operation.error || `Image operation ${operation.state}`;
       throw new PuteredError(`${message}. Inspect operation ${id} before retrying.`,
         operation.state === "unknown" ? "CONFLICT" : "PACKAGE_INVALID");
@@ -75,7 +75,6 @@ async function uploadArchiveParts(transport: Transport, file: FileHandle, name: 
   let completedBytes = 0;
   const progress = () => options.onProgress?.({ completedBytes, totalBytes });
   progress();
-
   const id = randomUUID();
   options.onOperation?.(id);
   const operation = await transport.request("/preset-operations", "POST", operationSchema,
@@ -85,29 +84,26 @@ async function uploadArchiveParts(transport: Transport, file: FileHandle, name: 
 
   while (completedBytes < totalBytes) {
     cancelled(options.signal);
-    const bytes = await readExactChunk(file, completedBytes, Math.min(chunkBytes, totalBytes - completedBytes),
-      "Archive changed during upload.");
+    const bytes = await readExactChunk(file, completedBytes, Math.min(chunkBytes, totalBytes - completedBytes), "Archive changed during upload.");
     const index = Math.floor(completedBytes / chunkBytes);
     const hash = createHash("sha256").update(bytes).digest("hex");
-    const part = await transport.request(`/preset-operations/${id}/parts/${index}`, "PUT",
-      z.object({ index: z.literal(index), bytes: z.literal(bytes.length), sha256: z.literal(hash) }),
-      undefined, options.signal, bytes);
+    const part = await transport.request(`/preset-operations/${id}/parts/${index}`, "PUT", partAckSchema, undefined, options.signal, bytes);
+    if (part.index !== index || part.bytes !== bytes.length || part.sha256 !== hash)
+      throw new PuteredError("Putered response does not match its contract.", "PROTOCOL_ERROR");
     digest.update(bytes);
     completedBytes += part.bytes;
     progress();
   }
-
   const completed = await transport.request(`/preset-operations/${id}/complete`, "POST", operationSchema, {}, options.signal);
   if (completed.id !== id) throw new PuteredError("Operation ID mismatch.", "PROTOCOL_ERROR");
-  const result = await waitOperation(transport, id, options.signal);
-  return verifyUploadedPreset(result, digest.digest("hex"), totalBytes, name, "Uploaded image mismatch.");
+  return verifyUploadedPreset(await waitOperation(transport, id, options.signal), digest.digest("hex"), totalBytes, name, "Uploaded image mismatch.");
 }
 
 export async function capturePreset(transport: Transport, environmentId: string, options: CapturePresetOptions): Promise<Preset> {
   inputContract(environmentSchema.shape.id, environmentId);
   const { signal, onOperation, ...value } = options;
   const request = inputContract(capturePresetSchema, value);
-  const scope = captureScope(request);
+  const scope = request.mode === "state" ? "state" : "complete";
   if (scope !== "state" && (request.workspace.length || request.home.length))
     throw new PuteredError("Save scopes do not accept workspace/home selections.", "INVALID_INPUT");
   cancelled(signal);
@@ -122,14 +118,11 @@ export async function capturePreset(transport: Transport, environmentId: string,
     if (operation.id !== id) throw new PuteredError("Operation ID mismatch.", "PROTOCOL_ERROR");
     result = await waitOperation(transport, id, signal);
   } else {
-    result = await transport.request(`/environments/${environmentId}/preset`, "POST", presetResponseSchema, {
-      name: request.name, workspace: request.workspace, home: request.home,
-      ...(request.mode === undefined ? {} : { mode: request.mode }),
-    }, signal);
+    result = await transport.request(`/environments/${environmentId}/preset`, "POST", presetResponseSchema,
+      defined({ name: request.name, workspace: request.workspace, home: request.home, mode: request.mode }), signal);
   }
-  const explicitScope = request.mode === "state";
   if (result.source !== "capture" || result.environmentId !== environmentId || result.name !== request.name ||
-    (explicitScope ? result.captureScope !== scope : !["complete", "workspace-only"].includes(result.captureScope ?? "")))
+    (request.mode === "state" ? result.captureScope !== scope : result.captureScope !== "complete" && result.captureScope !== "workspace-only"))
     throw new PuteredError("Captured preset does not match the request.", "PROTOCOL_ERROR");
   return result;
 }
@@ -137,7 +130,7 @@ export async function capturePreset(transport: Transport, environmentId: string,
 export class Presets {
   constructor(private readonly transport: Transport) {}
   async operation(id: string, options: PresetRequestOptions = {}) {
-    inputContract(z.string().uuid(), id);
+    inputContract(uuidSchema, id);
     cancelled(options.signal);
     const record = await this.transport.request(`/preset-operations/${id}`, "GET", operationSchema, undefined, options.signal);
     if (record.id !== id) throw new PuteredError("Operation ID mismatch.", "PROTOCOL_ERROR");
@@ -145,7 +138,7 @@ export class Presets {
   }
   async list(options: PresetRequestOptions = {}): Promise<Preset[]> {
     cancelled(options.signal);
-    return this.transport.request("/presets", "GET", z.array(presetResponseSchema), undefined, options.signal);
+    return this.transport.request("/presets", "GET", presetListSchema, undefined, options.signal);
   }
   async get(id: string, options: PresetRequestOptions = {}): Promise<Preset> {
     inputContract(presetIdSchema, id); cancelled(options.signal);
@@ -166,8 +159,7 @@ export class Presets {
       if (!stat.isFile()) throw new PuteredError("Preset archive must be a regular file.", "INVALID_INPUT");
       if (stat.size > PRESET_MAX_BYTES) throw new PuteredError("Preset archive exceeds 1 GiB.", "PAYLOAD_TOO_LARGE");
       if (stat.size < 1024) throw new PuteredError("Preset archive is too small to be an OCI layout tar.", "INVALID_INPUT");
-      if (this.transport.accountApi)
-        return await uploadArchiveParts(this.transport, file, name, stat.size, options);
+      if (this.transport.accountApi) return await uploadArchiveParts(this.transport, file, name, stat.size, options);
 
       const digest = createHash("sha256");
       let completedBytes = 0;
@@ -188,8 +180,7 @@ export class Presets {
         archiveType, stat.size, options.signal);
       if (completedBytes !== stat.size)
         throw new PuteredError("Uploaded preset does not match the supplied archive.", "PROTOCOL_ERROR");
-      return verifyUploadedPreset(result, digest.digest("hex"), stat.size, name,
-        "Uploaded preset does not match the supplied archive.");
+      return verifyUploadedPreset(result, digest.digest("hex"), stat.size, name, "Uploaded preset does not match the supplied archive.");
     } catch (error) {
       cancelled(options.signal);
       if (error instanceof PuteredError) throw error;
@@ -201,17 +192,14 @@ export class Presets {
     inputContract(presetIdSchema, id);
     const destination = pathInput(options.destination);
     cancelled(options.signal);
-    try {
-      await lstat(destination);
-      throw new PuteredError("Download destination already exists.", "CONFLICT");
-    } catch (error) {
+    try { await lstat(destination); throw new PuteredError("Download destination already exists.", "CONFLICT"); }
+    catch (error) {
       if (error instanceof PuteredError) throw error;
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         throw new PuteredError("Could not inspect download destination.", "STORAGE_ERROR", { cause: error });
     }
     const record = await this.get(id, options);
-    let staging: string | undefined;
-    let response: Response | undefined;
+    let staging: string | undefined, response: Response | undefined;
     try {
       staging = await mkdtemp(join(dirname(destination), ".putered-download-"));
       const path = join(staging, "archive.tar");

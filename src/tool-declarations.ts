@@ -5,6 +5,7 @@ import { PuteredError } from "./errors.js";
 import { createHash } from "node:crypto";
 
 interface Declaration { source: string; text: string; extension: string }
+const declarationExt = (file: string) => file.endsWith(".d.mts") ? ".d.mts" : file.endsWith(".d.cts") ? ".d.cts" : ".d.ts";
 
 // TypeScript can infer relative imports into an external package when the source
 // project is CommonJS. Rebind them to a public export before relocating the graph.
@@ -20,9 +21,10 @@ function publicSpecifier(file: string, matches: (specifier: string) => boolean):
         directory = parent;
         continue;
       }
+      const ext = declarationExt(file);
       const sameFile = (target: string) => {
         const candidate = resolve(directory, target);
-        return candidate === file || candidate.replace(/\.[cm]?js$/, file.endsWith(".d.mts") ? ".d.mts" : file.endsWith(".d.cts") ? ".d.cts" : ".d.ts") === file;
+        return candidate === file || candidate.replace(/\.[cm]?js$/, ext) === file;
       };
       const targets = (value: unknown): string[] => typeof value === "string" ? [value] :
         value && typeof value === "object" ? Object.values(value).flatMap(targets) : [];
@@ -36,7 +38,7 @@ function publicSpecifier(file: string, matches: (specifier: string) => boolean):
         }
         if (key.includes("*") && target.includes("*")) {
           const [prefix, suffix] = resolve(directory, target).split("*");
-          const declarationSuffix = suffix.replace(/\.[cm]?js$/, file.endsWith(".d.mts") ? ".d.mts" : file.endsWith(".d.cts") ? ".d.cts" : ".d.ts");
+          const declarationSuffix = suffix.replace(/\.[cm]?js$/, ext);
           for (const ending of [suffix, declarationSuffix]) if (file.startsWith(prefix) && file.endsWith(ending)) {
             const match = file.slice(prefix.length, ending ? -ending.length : undefined);
             const specifier = pkg.name + key.slice(1).replace("*", match);
@@ -74,7 +76,7 @@ export async function pluginDeclarations(entrypoint: string, outfile: string): P
   host.writeFile = (file, text, _bom, _error, sources) => {
     if (!sources?.length || !/\.d\.[cm]?ts$/.test(file)) return;
     const source = resolve(sources[0].fileName);
-    declarations.set(source, { source, text, extension: file.endsWith(".d.mts") ? ".d.mts" : file.endsWith(".d.cts") ? ".d.cts" : ".d.ts" });
+    declarations.set(source, { source, text, extension: declarationExt(file) });
   };
   let program = ts.createProgram([entry], options, host);
   let root = options.rootDir!;
@@ -98,8 +100,8 @@ export async function pluginDeclarations(entrypoint: string, outfile: string): P
   // Local hand-authored .d.ts dependencies are not emitted by TypeScript.
   for (const file of program.getSourceFiles()) {
     if (file.isDeclarationFile && !program.isSourceFileDefaultLibrary(file) && !program.isSourceFileFromExternalLibrary(file)) {
-      declarations.set(resolve(file.fileName), { source: resolve(file.fileName), text: file.text,
-        extension: file.fileName.endsWith(".d.mts") ? ".d.mts" : file.fileName.endsWith(".d.cts") ? ".d.cts" : ".d.ts" });
+      const source = resolve(file.fileName);
+      declarations.set(source, { source, text: file.text, extension: declarationExt(file.fileName) });
     }
   }
   if (!declarations.has(entry)) throw new PuteredError("No declaration was emitted for the plugin entrypoint.", "PACKAGE_INVALID");

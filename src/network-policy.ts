@@ -1,43 +1,36 @@
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
 import { z } from "zod";
 export const DEFAULT_INTERNET_BYTES = 256 * 1024 * 1024;
 
-type Rule = { kind: "host"; host: string; wildcard: boolean; protocol?: "http:" | "https:" } |
-  { kind: "ip"; block: BlockList };
-const validHost = (host: string) => host.length <= 253 && host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+export const validHost = (host: string) =>
+  host.length <= 253 && host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
 
 /** Rules identify connection destinations, never encrypted URL paths. */
-function parseNetworkRule(value: string): Rule {
-  if (!value || value !== value.trim() || value.length > 512 || /[\\\s?#@]/.test(value)) throw new Error("Invalid network destination rule.");
+function validNetworkRule(value: string): boolean {
+  if (!value || value !== value.trim() || value.length > 512 || /[\\\s?#@]/.test(value)) return false;
   if (value.includes("://")) {
-    const url = new URL(value);
-    if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[0-9]+)?\/?$/i.test(value) ||
-        !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.port || url.pathname !== "/" || url.search || url.hash)
-      throw new Error("URL rules must be HTTP(S) origins without paths or custom ports.");
-    const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
-    if (!isIP(host) && !validHost(host)) throw new Error("Invalid network hostname.");
-    return { kind: "host", host, wildcard: false, protocol: url.protocol as "http:" | "https:" };
+    if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[0-9]+)?\/?$/i.test(value)) return false;
+    try {
+      const url = new URL(value);
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.port || url.pathname !== "/" || url.search || url.hash)
+        return false;
+      const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+      return !!(isIP(host) || validHost(host));
+    } catch { return false; }
   }
   const [address, prefix, extra] = value.split("/");
   const family = isIP(address);
   if (family) {
-    const block = new BlockList(), type = family === 4 ? "ipv4" : "ipv6";
-    if (prefix === undefined) block.addAddress(address, type);
-    else {
-      if (extra !== undefined || !/^(0|[1-9][0-9]*)$/.test(prefix) || Number(prefix) > (family === 4 ? 32 : 128)) throw new Error("Invalid IP range.");
-      block.addSubnet(address, Number(prefix), type);
-    }
-    return { kind: "ip", block };
+    if (prefix === undefined) return true;
+    return extra === undefined && /^(0|[1-9][0-9]*)$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128);
   }
-  const wildcard = value.startsWith("*."), host = (wildcard ? value.slice(2) : value).toLowerCase().replace(/\.$/, "");
-  if (prefix !== undefined || !validHost(host) ||
-      isIP(new URL(`http://${host}`).hostname)) throw new Error("Use a hostname, *.hostname, IP, CIDR or HTTP(S) origin.");
-  return { kind: "host", host, wildcard };
+  const host = (value.startsWith("*.") ? value.slice(2) : value).toLowerCase().replace(/\.$/, "");
+  if (prefix !== undefined || !validHost(host)) return false;
+  try { return !isIP(new URL(`http://${host}`).hostname); } catch { return false; }
 }
-export const networkRuleSchema = z.string().max(512).refine(value => {
-  try { parseNetworkRule(value); return true; } catch { return false; }
-}, "Use a hostname, *.hostname, IP, CIDR or HTTP(S) origin without a path.");
-export const networkRulesSchema = z.strictObject({
+const networkRuleSchema = z.string().max(512).refine(validNetworkRule,
+  "Use a hostname, *.hostname, IP, CIDR or HTTP(S) origin without a path.");
+const networkRulesSchema = z.strictObject({
   allow: z.array(networkRuleSchema).max(128).optional(),
   deny: z.array(networkRuleSchema).max(128).optional(),
 });

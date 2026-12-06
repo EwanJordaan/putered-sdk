@@ -1,20 +1,21 @@
 import { z } from "zod";
+import { validHost } from "./network-policy.js";
 
 const domain = z.string().max(253).refine(value => value === "*" ||
   /^(?:\*\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(value) &&
-  (value.startsWith("*.") ? value.slice(2) : value).split(".").every(label =>
-    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)), "Use a lowercase hostname or *.hostname.");
+  validHost(value.startsWith("*.") ? value.slice(2) : value), "Use a lowercase hostname or *.hostname.");
 const reservedHeaders = new Set(["host", "connection", "content-length", "transfer-encoding", "upgrade", "te", "trailer",
   "keep-alive", "proxy-authorization", "proxy-authenticate", "proxy-connection", "accept-encoding"]);
 const header = z.string().min(1).max(128).regex(/^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$/)
   .refine(value => !reservedHeaders.has(value.toLowerCase()), "This header is managed by the gateway.");
 const headers = z.record(header, z.string().min(1).max(8192).regex(/^[\x20-\x7e\x80-\xff]+$/))
-  .refine(value => Object.keys(value).length > 0 && Object.keys(value).length <= 16 &&
-    new Set(Object.keys(value).map(key => key.toLowerCase())).size === Object.keys(value).length,
-  "Provide 1–16 distinct headers.");
+  .refine(value => {
+    const keys = Object.keys(value);
+    return keys.length > 0 && keys.length <= 16 && new Set(keys.map(k => k.toLowerCase())).size === keys.length;
+  }, "Provide 1–16 distinct headers.");
 const path = z.string().min(1).max(2048).refine(value => value.startsWith("/") && !/[\\?#\x00-\x20\x7f]/.test(value));
 const matcher = z.union([z.strictObject({ exact: path }), z.strictObject({ startsWith: path })]);
-export const outboundRuleSchema = z.union([
+const outboundRuleSchema = z.union([
   z.strictObject({
     match: z.strictObject({
       path: matcher.optional(),
@@ -33,15 +34,14 @@ const outboundPolicyShape = z.union([
 ]);
 // A minimum JSON string value is 3 bytes; "<redacted>" is 12 bytes.
 // Four times the authored limit therefore also covers previously stored readback.
-export const OUTBOUND_POLICY_MAX_BYTES = 64 * 1024;
-export const OUTBOUND_POLICY_READBACK_MAX_BYTES = 4 * OUTBOUND_POLICY_MAX_BYTES;
+const OUTBOUND_POLICY_MAX_BYTES = 64 * 1024;
+const OUTBOUND_POLICY_READBACK_MAX_BYTES = 4 * OUTBOUND_POLICY_MAX_BYTES;
 export const outboundPolicySchema = outboundPolicyShape.refine(value =>
   Buffer.byteLength(JSON.stringify(value)) <= OUTBOUND_POLICY_READBACK_MAX_BYTES, "Network policy readback exceeds 256 KiB.");
 export const outboundPolicyWriteSchema = outboundPolicyShape.refine(value =>
   Buffer.byteLength(JSON.stringify(value)) <= OUTBOUND_POLICY_MAX_BYTES, "Network policy exceeds 64 KiB.").refine(value =>
   !policyHeaderValues(value).includes("<redacted>"), "Resubmit the authored policy, not redacted readback.");
 export type OutboundPolicy = z.infer<typeof outboundPolicySchema>;
-export type OutboundRule = z.infer<typeof outboundRuleSchema>;
 
 export const environmentVariablesSchema = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
   z.string().refine(value => !value.includes("\0")))
@@ -50,7 +50,7 @@ export const updateEnvironmentSchema = z.strictObject({
   env: environmentVariablesSchema.optional(), networkPolicy: outboundPolicyWriteSchema.optional(),
 }).refine(value => Object.keys(value).length > 0, "Provide env or networkPolicy.");
 
-export function policyHeaderValues(policy: OutboundPolicy): string[] {
+function policyHeaderValues(policy: OutboundPolicy): string[] {
   return typeof policy === "string" || Array.isArray(policy.allow) ? [] : Object.values(policy.allow)
     .flatMap(rules => rules.flatMap(rule => "transform" in rule ? rule.transform.flatMap(value => Object.values(value.headers)) : []));
 }

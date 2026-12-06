@@ -1,22 +1,18 @@
 import { z } from "zod";
 import { Readable, Writable } from "node:stream";
-import { runCommandSchema, resourcesSchema, type EnvironmentRecord } from "../tool-contract.js";
+import { runCommandSchema, resourcesSchema, samePersistence, uuidSchema, type EnvironmentRecord, type Persistence } from "../tool-contract.js";
 import { freezeRecord, type DeepReadonly } from "../tool-definition.js";
 import { PuteredError } from "../errors.js";
-import { samePersistence, type Persistence } from "../persistence-contract.js";
 import { updateEnvironmentSchema, type OutboundPolicy } from "../outbound-policy.js";
 import type { Transport } from "./transport.js";
-import { assertEnvAndOutboundPolicy, callOptions, inputContract, mergeResources, type CallOptions } from "./input-contract.js";
-import { asyncExecution } from "./execution.js";
-import { commandResult, type CommandResult } from "./command-output.js";
+import { asBuffer, assertEnvAndOutboundPolicy, defined, environmentResponseSchema, execResultSchema, executionCallOptions, inputContract, type CallOptions } from "./input-contract.js";
 import {
-  CommandHandle, commandTicketSchema, loadCommandHandle, pipeCommand,
-  pumpCommandInput, pumpCommandOutput, registerCommandTicket, type GetCommandOptions,
+  asyncExecution, CommandHandle, commandResult, commandTicketSchema, loadCommandHandle, pipeCommand,
+  pumpCommandInput, pumpCommandOutput, registerCommandTicket, type CommandResult, type GetCommandOptions,
 } from "./commands.js";
 import { capturePreset, type CapturePresetOptions } from "./presets.js";
 import { EnvironmentTerminals } from "./terminals.js";
 import { EnvironmentTools } from "./tools.js";
-import { environmentResponseSchema, execResultSchema } from "./responses.js";
 
 export interface ExecOptions extends CallOptions { async?: boolean; check?: boolean; requestId?: string }
 interface RunOptionsBase extends CallOptions {
@@ -29,6 +25,9 @@ export type RunOptions = RunOptionsBase & (
 );
 export type ExecResult = CommandResult;
 
+const stopResponseSchema = z.object({ id: z.string(), stopped: z.literal(true) });
+const deleteResponseSchema = z.object({ id: z.string(), deleted: z.literal(true) });
+
 function assertBooleanFlags(options: Record<string, unknown>, names: readonly string[]): void {
   for (const name of names)
     if (options[name] !== undefined && typeof options[name] !== "boolean")
@@ -38,7 +37,7 @@ function assertBooleanFlags(options: Record<string, unknown>, names: readonly st
 /** Caller IDs are supported by the direct server and force async submission. */
 function recoveryOptions(options: { requestId?: string; async?: boolean }): { requestId?: string } {
   if (options.requestId === undefined) return {};
-  if (!z.string().uuid().safeParse(options.requestId).success || options.requestId !== options.requestId.toLowerCase())
+  if (!uuidSchema.safeParse(options.requestId).success || options.requestId !== options.requestId.toLowerCase())
     throw new PuteredError("requestId must be a lowercase UUID.", "INVALID_INPUT");
   if (options.async === false) throw new PuteredError("requestId requires async execution.", "INVALID_INPUT");
   return { requestId: options.requestId };
@@ -57,9 +56,7 @@ export class Environment {
   /** Display name returned by Putered; older records may omit it. */
   get name(): string | undefined { return this.record.name; }
   /** Stored creation-time policy. Reconnect keeps this choice. */
-  get persistence(): Persistence {
-    return structuredClone(this.record.persistence ?? "full");
-  }
+  get persistence(): Persistence { return structuredClone(this.record.persistence ?? "full"); }
   /** Environment variables stored with this environment. */
   get env(): DeepReadonly<Record<string, string>> | undefined {
     return this.record.env === undefined ? undefined : freezeRecord(structuredClone(this.record.env));
@@ -68,26 +65,20 @@ export class Environment {
   get networkPolicy(): DeepReadonly<OutboundPolicy> | undefined {
     return this.record.networkPolicy === undefined ? undefined : freezeRecord(structuredClone(this.record.networkPolicy));
   }
-  private executionOptions(options: CallOptions) {
-    const resources = mergeResources(this.configResources, this.record.settings.resources, options.resources);
-    return callOptions({ ...options, ...(Object.keys(resources).length ? { resources } : {}) });
-  }
-  capturePreset(options: CapturePresetOptions) {
-    return capturePreset(this.transport, this.id, options);
-  }
+  capturePreset(options: CapturePresetOptions) { return capturePreset(this.transport, this.id, options); }
   getCommand(id: string, options: GetCommandOptions = {}): Promise<CommandHandle> {
     return loadCommandHandle(this.transport, this.id, id, options);
   }
   /** Save the selected filesystem scope and release local state. Finish or cancel
    * active commands/terminals first. Does not save live processes or RAM. */
   async stop(options: { signal?: AbortSignal } = {}): Promise<{ id: string; stopped: true }> {
-    return this.transport.request(`/environments/${this.id}/stop`, "POST",
-      z.object({ id: z.literal(this.id), stopped: z.literal(true) }), {}, options.signal);
+    const res = await this.transport.request(`/environments/${this.id}/stop`, "POST", stopResponseSchema, {}, options.signal);
+    if (res.id !== this.id) throw new PuteredError("Environment response identity mismatch.", "PROTOCOL_ERROR");
+    return res;
   }
   /** Restore saved files now. exec/run also resume automatically on demand. */
   async resume(options: { signal?: AbortSignal } = {}): Promise<Environment> {
-    const record = await this.transport.request(`/environments/${this.id}/resume`, "POST",
-      environmentResponseSchema, {}, options.signal);
+    const record = await this.transport.request(`/environments/${this.id}/resume`, "POST", environmentResponseSchema, {}, options.signal);
     if (record.id !== this.id) throw new PuteredError("Environment response identity mismatch.", "PROTOCOL_ERROR");
     if (!samePersistence(this.persistence, record.persistence ?? "full"))
       throw new PuteredError("Resume response changed the environment's persistence policy.", "PROTOCOL_ERROR");
@@ -104,24 +95,26 @@ export class Environment {
   }
   /** Permanently delete this environment and its stored workspace data. */
   async delete(options: { signal?: AbortSignal } = {}): Promise<{ id: string; deleted: true }> {
-    return this.transport.request(`/environments/${this.id}`, "DELETE",
-      z.object({ id: z.literal(this.id), deleted: z.literal(true) }), undefined, options.signal);
+    const res = await this.transport.request(`/environments/${this.id}`, "DELETE", deleteResponseSchema, undefined, options.signal);
+    if (res.id !== this.id) throw new PuteredError("Environment response identity mismatch.", "PROTOCOL_ERROR");
+    return res;
   }
   /** Stored settings from create/connect; no request or live health check. */
   describe(): DeepReadonly<EnvironmentRecord> { return freezeRecord(structuredClone(this.record)); }
+  private async executeCommand(endpoint: "exec" | "run", input: Parameters<typeof asyncExecution>[2], options: ExecOptions): Promise<ExecResult> {
+    const result = options.async || options.requestId !== undefined
+      ? await asyncExecution(this.transport, this.id, input, options.signal, endpoint)
+      : await this.transport.request(`/environments/${this.id}/${endpoint}`, "POST", execResultSchema, input, options.signal);
+    return commandResult(result, options.check ?? true);
+  }
   async exec(command: string, options: ExecOptions = {}): Promise<ExecResult> {
     if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 64 * 1024)
       throw new PuteredError("Command must be nonempty and no larger than 64 KiB.", "INVALID_INPUT");
     assertBooleanFlags(options as Record<string, unknown>, ["async", "check"]);
-    const input = {
-      command,
-      ...recoveryOptions(options),
-      ...this.executionOptions(options),
-    };
-    const result = options.async || options.requestId !== undefined
-      ? await asyncExecution(this.transport, this.id, input, options.signal)
-      : await this.transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, options.signal);
-    return commandResult(result, options.check ?? true);
+    return this.executeCommand("exec", {
+      command, ...recoveryOptions(options),
+      ...executionCallOptions(options, this.configResources, this.record.settings.resources),
+    }, options);
   }
   run(program: string, args: readonly string[] | undefined, options: RunOptions & { detached: true }): Promise<CommandHandle>;
   run(program: string, args?: readonly string[], options?: RunOptions & { detached?: false | undefined }): Promise<ExecResult>;
@@ -143,41 +136,28 @@ export class Environment {
       throw new PuteredError("Sudo is unsupported for direct Wasm Git.", "INVALID_INPUT");
     if (program === "git" && openStdin)
       throw new PuteredError("Interactive stdin is unsupported for direct Wasm Git.", "INVALID_INPUT");
-    const stdinBytes = typeof options.stdin === "string" ? Buffer.from(options.stdin)
-      : options.stdin instanceof Uint8Array ? Buffer.from(options.stdin) : undefined;
+    const stdinBytes = typeof options.stdin === "string" || options.stdin instanceof Uint8Array ? asBuffer(options.stdin) : undefined;
     if (stdinBytes && stdinBytes.byteLength > 64 * 1024)
       throw new PuteredError("Static stdin exceeds 64 KiB.", "PAYLOAD_TOO_LARGE");
-    const command = inputContract(runCommandSchema, { program, args,
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(options.env === undefined ? {} : { env: options.env }),
-      ...(stdinBytes === undefined ? {} : { stdinBase64: stdinBytes.toString("base64") }),
-      ...(openStdin ? { stdinOpen: true } : {}),
-      ...(options.sudo === undefined ? {} : { sudo: options.sudo }),
-    });
+    const command = inputContract(runCommandSchema, defined({
+      program, args, cwd: options.cwd, env: options.env,
+      stdinBase64: stdinBytes?.toString("base64"), stdinOpen: openStdin ? true : undefined, sudo: options.sudo,
+    }));
     const input = {
-      ...command,
-      ...recoveryOptions(options),
-      ...this.executionOptions(options),
+      ...command, ...recoveryOptions(options),
+      ...executionCallOptions(options, this.configResources, this.record.settings.resources),
     };
-    const interactive = options.detached === true || options.stdout !== undefined || options.stderr !== undefined || openStdin;
-    if (interactive) {
+    if (options.detached === true || options.stdout !== undefined || options.stderr !== undefined || openStdin) {
       const handle = await this.startRun(input, options);
       if (options.detached) return handle;
-      const result = await pipeCommand(handle, options);
-      return commandResult(result, options.check ?? true);
+      return commandResult(await pipeCommand(handle, options), options.check ?? true);
     }
-    const result = options.async || options.requestId !== undefined
-      ? await asyncExecution(this.transport, this.id, input, options.signal, "run", true)
-      : await this.transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
-    return commandResult(result, options.check ?? true);
+    return this.executeCommand("run", input, options);
   }
   private async startRun(input: Record<string, unknown>, options: RunOptions): Promise<CommandHandle> {
-    const ticket = await this.transport.request(
-      `/environments/${this.id}/run?async=1`, "POST", commandTicketSchema, input, options.signal,
-    );
+    const ticket = await this.transport.request(`/environments/${this.id}/run?async=1`, "POST", commandTicketSchema, input, options.signal);
     const path = registerCommandTicket(this.transport, this.id, ticket, input.requestId as string | undefined);
-    const handle = new CommandHandle(this.transport, this.id, ticket.jobId, path, input.program as string,
-      false, 0, input.stdinOpen === true);
+    const handle = new CommandHandle(this.transport, this.id, ticket.jobId, path, input.program as string, false, 0, input.stdinOpen === true);
     if (options.signal) {
       if (options.signal.aborted) {
         await handle.kill("SIGKILL").catch(() => undefined);
@@ -187,16 +167,13 @@ export class Environment {
       options.signal.addEventListener("abort", abort, { once: true });
       handle.setAbortCleanup(() => options.signal?.removeEventListener("abort", abort));
     }
-    if (options.detached && options.stdin instanceof Readable) {
+    if (options.detached && options.stdin instanceof Readable)
       void pumpCommandInput(handle, options.stdin).catch(error => handle.recordInputFailure(error));
-    }
     if (options.detached && (options.stdout || options.stderr)) {
-      const outputPump = pumpCommandOutput(handle, options.stdout, options.stderr)
-        .catch(error => {
-          handle.recordOutputFailure(error);
-          return handle.kill("SIGKILL").catch(() => undefined);
-        });
-      handle.trackOutputPump(outputPump);
+      handle.trackOutputPump(pumpCommandOutput(handle, options.stdout, options.stderr).catch(error => {
+        handle.recordOutputFailure(error);
+        return handle.kill("SIGKILL").catch(() => undefined);
+      }));
     }
     if (options.detached) void handle.wait({ check: false }).catch(() => undefined);
     return handle;

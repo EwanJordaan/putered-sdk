@@ -1,24 +1,21 @@
 import { z } from "zod";
-import { createEnvironmentSchema, environmentSchema, type EnvironmentRecord } from "../tool-contract.js";
+import { createEnvironmentSchema, environmentSchema, samePersistence, type EnvironmentRecord, type Persistence } from "../tool-contract.js";
 import { canonical, type ToolMap } from "../tool-definition.js";
 import { PuteredError } from "../errors.js";
-import { samePersistence, type Persistence } from "../persistence-contract.js";
 import { Transport } from "./transport.js";
 import { Assets } from "./assets.js";
 import { Presets } from "./presets.js";
 import { Tools, type ToolReference } from "./tools.js";
 import { Environment } from "./environment.js";
-import { assertEnvAndOutboundPolicy, assertNetworkPreserved, inputContract, mergeResources } from "./input-contract.js";
+import { assertEnvAndOutboundPolicy, assertNetworkPreserved, defined, environmentResponseSchema, inputContract, mergeResources } from "./input-contract.js";
 import { loadSdkConfig, type SdkConfig } from "./config.js";
-import { environmentResponseSchema } from "./responses.js";
 
 export { Tools } from "./tools.js";
 export type { ToolReference, ToolUseOptions } from "./tools.js";
 export { Environment } from "./environment.js";
 export type { ExecOptions, ExecResult, RunOptions } from "./environment.js";
 export type { CallOptions } from "./input-contract.js";
-export { CommandError } from "./command-output.js";
-export { CommandHandle } from "./commands.js";
+export { CommandError, CommandHandle } from "./commands.js";
 export type { CommandSignal, OutputChunk, OutputBytesChunk, LogOptions, GetCommandOptions } from "./commands.js";
 export { TerminalSession } from "./terminals.js";
 export type { TerminalState } from "./terminals.js";
@@ -28,7 +25,7 @@ export type { AssetReference, AssetPlatform } from "../asset-contract.js";
 export type { AssetUploadOptions } from "./assets.js";
 export type { Preset, PresetSaveScope } from "../preset-contract.js";
 export type { CapturePresetOptions, PresetRequestOptions, PresetTransferOptions, PresetUploadOptions, PresetDownloadOptions } from "./presets.js";
-export type { Persistence } from "../persistence-contract.js";
+export type { Persistence } from "../tool-contract.js";
 export type { OutboundPolicy } from "../outbound-policy.js";
 export type { SdkConfig } from "./config.js";
 export type { InternetPolicy, NetworkRuntime } from "../network-policy.js";
@@ -61,13 +58,10 @@ function environmentRequest(value: EnvironmentOptions, config: SdkConfig) {
   const resources = mergeResources(config.resources, settingsObject?.resources);
   return inputContract(createEnvironmentSchema, {
     ...rest,
-    ...(persistence === undefined ? {} : { persistence }),
-    ...(execution === undefined ? {} : { execution }),
-    ...(tools === undefined ? {} : { tools: Array.isArray(tools) ? tools.map(tool => tool?.id) : tools }),
+    ...defined({ persistence, execution, tools: tools === undefined ? undefined : Array.isArray(tools) ? tools.map(tool => tool?.id) : tools }),
     settings: settings !== undefined && !settingsObject ? settings : {
       ...settingsObject,
-      ...(Object.keys(resources).length ? { resources } : {}),
-      ...(network === undefined ? {} : { network }),
+      ...defined({ resources: Object.keys(resources).length ? resources : undefined, network }),
     },
   });
 }
@@ -76,7 +70,7 @@ function checkEnvironmentResponse(request: z.output<typeof createEnvironmentSche
   if (request.persistence !== undefined && (record.persistence === undefined || !samePersistence(request.persistence, record.persistence)))
     throw new PuteredError("Environment response does not preserve the requested persistence policy.", "PROTOCOL_ERROR");
   const expectedExecution = request.execution === undefined ? undefined
-    : { default: request.execution.default ?? "native", ...(request.execution.programs === undefined ? {} : { programs: request.execution.programs }) };
+    : { default: request.execution.default ?? "native", ...defined({ programs: request.execution.programs }) };
   if (expectedExecution !== undefined && canonical(expectedExecution) !== canonical(record.execution ?? null))
     throw new PuteredError("Environment response does not preserve the requested execution preference.", "PROTOCOL_ERROR");
   if (request.name !== undefined && record.name !== request.name)
@@ -87,15 +81,12 @@ function checkEnvironmentResponse(request: z.output<typeof createEnvironmentSche
   for (const key of ["git", "execution", "timeoutMs", "resources"] as const)
     if (request.settings?.[key] !== undefined && canonical(request.settings[key]) !== canonical(record.settings[key] ?? null))
       throw new PuteredError("Environment response does not match the requested settings.", "PROTOCOL_ERROR");
-  const wanted = request.settings?.network;
-  const actual = record.settings.network;
+  const wanted = request.settings?.network, actual = record.settings.network;
   if (wanted) {
     if (wanted.mode !== actual?.mode)
       throw new PuteredError("Environment response does not preserve the requested network policy.", "PROTOCOL_ERROR");
-    assertNetworkPreserved(wanted, actual, "PROTOCOL_ERROR", {
-      rules: "Environment response does not preserve the requested network policy.",
-      limit: "Environment response does not preserve the requested network policy.",
-    });
+    const msg = "Environment response does not preserve the requested network policy.";
+    assertNetworkPreserved(wanted, actual, "PROTOCOL_ERROR", { rules: msg, limit: msg });
   }
 }
 

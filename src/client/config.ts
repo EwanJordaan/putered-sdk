@@ -1,8 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { z } from "zod";
-import { environmentSettingsSchema, executionPreferenceSchema, resourcesSchema } from "../tool-contract.js";
+import { environmentSettingsSchema, executionPreferenceSchema, persistenceSchema, resourcesSchema } from "../tool-contract.js";
 import { PuteredError } from "../errors.js";
-import { persistenceSchema } from "../persistence-contract.js";
 
 export const SDK_CONFIG_FILE = "putered.config.json";
 const schema = z.strictObject({ network: environmentSettingsSchema.shape.network, persistence: persistenceSchema.optional(),
