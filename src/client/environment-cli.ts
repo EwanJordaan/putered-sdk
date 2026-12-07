@@ -1,10 +1,8 @@
 import { clientFromEnv, parseCliFlags, withSignalAbort } from "./cli-helpers.js";
 import { persistenceSchema } from "../persistence-contract.js";
 
-export const environmentUsage = `Usage: putered environments create [--template <preset-id|general>] [--network internet|disabled] [--persistence full|workspace|workspace-and-dependencies|none|custom] [--include <guest-path>] [--exclude <guest-path>] [--json]
-       putered environments exec <id> [--json] -- <quoted shell command>
-       putered environments describe <id>
-Defaults: persistence and network come from putered.config.json. Custom paths are repeatable.`;
+import { environmentUsage } from "./cli-usage.js";
+export { environmentUsage } from "./cli-usage.js";
 
 export async function runEnvironmentCli(args: string[]) {
   if (args.includes("--help") || args[0] === "help") { console.log(environmentUsage); return; }

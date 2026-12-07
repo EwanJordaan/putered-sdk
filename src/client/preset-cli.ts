@@ -1,18 +1,8 @@
 import { type Preset } from "./sdk.js";
 import { clientFromEnv, parseCliFlags, withSignalAbort } from "./cli-helpers.js";
 
-export const presetUsage = `Usage:
-  putered presets upload <image.oci.tar> --name <name> [--json]
-  putered presets capture <environment-id> --name <name> [--json]
-  putered presets list [--json]
-  putered presets inspect <preset-id> [--json]
-  putered presets download <preset-id> --output <archive.tar> [--json]
-
-Persistence is chosen at environment creation with the top-level persistence option.
-Captures contain resumable selected state; persistence: none does not retain snapshots.
-Output shows actual stored bytes. Legacy --mode state
-accepts repeatable --workspace/--home selections. Downloads never overwrite files.
-Configure PUTERED_API_KEY from the Putered console.`;
+import { presetUsage } from "./cli-usage.js";
+export { presetUsage } from "./cli-usage.js";
 
 function describe(record: Preset) {
   const scope = record.captureScope === "workspace-only" ? "Workspace only (less storage)" :
