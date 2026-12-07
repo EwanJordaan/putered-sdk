@@ -1,18 +1,23 @@
 #!/usr/bin/env node
 import { lstat, writeFile } from "node:fs/promises";
-import { PuteredError } from "./sdk.js";
-import { clientFromEnv, parseCliFlags, withSignalAbort } from "./cli-helpers.js";
-import { runPresetCli, presetUsage } from "./preset-cli.js";
-import { runEnvironmentCli, environmentUsage } from "./environment-cli.js";
-import { assetPlatformSchema } from "../asset-contract.js";
+import { PuteredError } from "../errors.js";
+import { environmentUsage, presetUsage } from "./cli-usage.js";
 
 async function main() {
   if (["--help", "help"].includes(process.argv[2])) {
     console.log(`Usage: putered assets upload <file-or-directory> --platform linux-x64 --entrypoint name=path [--output tool.asset.ts] [--json]\n       putered plugin build <plugin.ts> <plugin.mjs>\n\n${environmentUsage}\n\n${presetUsage}`);
     return;
   }
-  if (process.argv[2] === "presets") return runPresetCli(process.argv.slice(3));
-  if (process.argv[2] === "environments") return runEnvironmentCli(process.argv.slice(3));
+  if (process.argv[2] === "presets" || process.argv[2] === "environments") {
+    const args = process.argv.slice(3);
+    const presets = process.argv[2] === "presets";
+    if (args.includes("--help") || args[0] === "help") {
+      console.log(presets ? presetUsage : environmentUsage);
+      return;
+    }
+    if (presets) return (await import("./preset-cli.js")).runPresetCli(args);
+    return (await import("./environment-cli.js")).runEnvironmentCli(args);
+  }
   const [group, action, source, ...args] = process.argv.slice(2);
   if (group === "plugin" && action === "build") {
     if (!source || args.length !== 1) throw new Error("Usage: putered plugin build <plugin.ts> <plugin.mjs>");
@@ -22,6 +27,9 @@ async function main() {
   }
   if (group !== "assets" || action !== "upload" || !source) throw new Error(
     "Usage: putered assets upload <file-or-directory> --platform linux-x64 --entrypoint name=path [--entrypoint ...] [--output tool.asset.ts]\n       putered presets --help");
+  const [{ clientFromEnv, parseCliFlags, withSignalAbort }, { assetPlatformSchema }] = await Promise.all([
+    import("./cli-helpers.js"), import("../asset-contract.js"),
+  ]);
   const { flags, booleans } = parseCliFlags(args, {
     valueFlags: ["--platform", "--output"],
     repeatableFlags: ["--entrypoint"],

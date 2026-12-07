@@ -3,7 +3,6 @@ import { artifactId, toolIdSchema, toolOptionsSchema, type EnvironmentRecord, ty
 import { canonical, freezeRecord, jsonValue, type DeepReadonly, type Json, type ToolMap, type ToolPlugin } from "../tool-definition.js";
 import { packageOf } from "../tool-artifact.js";
 import { PuteredError } from "../errors.js";
-import { cachedToolSchema } from "../tool-validation.js";
 import type { Transport } from "./transport.js";
 import { callOptions, inputContract, mergeResources, type CallOptions } from "./input-contract.js";
 import { storedToolResponseSchema, toolCallResponseSchema } from "./responses.js";
@@ -52,19 +51,23 @@ export class EnvironmentTools {
   call(reference: ToolReference, name: string, input: Json, options?: CallOptions): Promise<{ output: unknown }>;
   async call(reference: ToolReference<ToolMap | null>, name: string, input: unknown,
     options: CallOptions = {}): Promise<{ output: unknown }> {
-    if (!this.record.tools.includes(reference.id)) throw new PuteredError("Tool is not attached to this environment.", "POLICY_DENIED");
+    const id = reference.id;
+    if (!this.record.tools.includes(id)) throw new PuteredError("Tool is not attached to this environment.", "POLICY_DENIED");
     if (!Object.hasOwn(reference.manifest.tools, name)) throw new PuteredError("Unknown tool.", "NOT_FOUND");
     const definition = reference.manifest.tools[name];
+    // Capture caller-owned input and options before lazy-loading the validator.
+    const value = jsonValue(input);
+    const resources = mergeResources(this.configResources, this.record.settings.resources, options.resources);
+    const wireOptions = callOptions({ ...options, ...(Object.keys(resources).length ? { resources } : {}) });
+    const { signal } = options;
+    const { cachedToolSchema } = await import("../tool-validation.js");
     const validateInput = cachedToolSchema(definition.inputSchema);
     const validateOutput = cachedToolSchema(definition.outputSchema);
-    const value = jsonValue(input);
     if (!validateInput(value)) throw new PuteredError("Tool input does not match its schema.", "INVALID_INPUT");
-    const resources = mergeResources(this.configResources, this.record.settings.resources, options.resources);
     const result = await this.transport.request(`/environments/${this.record.id}/tools/call`, "POST",
       toolCallResponseSchema, {
-        id: reference.id, tool: name, input: value,
-        ...callOptions({ ...options, ...(Object.keys(resources).length ? { resources } : {}) }),
-      }, options.signal);
+        id, tool: name, input: value, ...wireOptions,
+      }, signal);
     if (!Object.hasOwn(result, "output")) throw new PuteredError("Missing tool output.", "INVALID_OUTPUT");
     let output: Json;
     try { output = jsonValue(result.output); }
