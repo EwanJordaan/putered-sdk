@@ -57,7 +57,7 @@ export const execResultSchema = z.object({
   memoryLimitExceeded: z.boolean().optional(),
   epoch: count.optional(),
   durableSeq: count.optional(),
-  isolateId: z.string().optional(),
+  isolateId: z.union([count, z.string()]).optional(),
   execution: executionMetricsSchema.optional(),
   allocationUsage: z.object({ enforced: z.literal(true), durationMs: count,
     cpuQuotaMicros: z.number().int().positive(), memoryBytes: z.number().int().positive(),
