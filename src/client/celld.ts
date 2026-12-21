@@ -96,6 +96,25 @@ const execPayloadSchema = commandMetaSchema.extend({
   stdinBase64: runCommandSchema.shape.stdinBase64,
 });
 
+const cellRunCommandSchema = z.strictObject({
+  ...runCommandSchema.shape,
+  program: z.string().min(1).max(256).refine(
+    value => !value.includes("\0") && value.trim() === value,
+    "Program must be a non-empty name or path without NUL.",
+  ),
+}).superRefine((value, context) => {
+  if (Buffer.byteLength(JSON.stringify({ program: value.program, args: value.args }), "utf8") > 65536)
+    context.addIssue({ code: "custom", message: "Program and arguments exceed 64 KiB." });
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 256 * 1024)
+    context.addIssue({ code: "custom", message: "Command input exceeds 256 KiB." });
+  if (value.env && Buffer.byteLength(JSON.stringify(value.env), "utf8") > 64 * 1024)
+    context.addIssue({ code: "custom", message: "Command environment exceeds 64 KiB." });
+  if (value.stdinBase64 && Buffer.from(value.stdinBase64, "base64").byteLength > 64 * 1024)
+    context.addIssue({ code: "custom", message: "Command stdin exceeds 64 KiB." });
+  if (value.stdinBase64 !== undefined && value.stdinOpen)
+    context.addIssue({ code: "custom", message: "Static stdin and open stdin are mutually exclusive." });
+});
+
 export type CellCompute = z.input<typeof computeInputSchema>;
 export type CellBackend = z.input<typeof backendSchema>;
 export type CellIsolation = z.input<typeof isolationSchema>;
@@ -288,7 +307,7 @@ export class Cell {
   async run(program: string, args: readonly string[] = [], options: CellRunOptions = {}): Promise<CommandResult | CommandHandle> {
     validateCellCommandOptions("run", options as Record<string, unknown>);
     const stdinBase64 = encodeStaticStdin(options.stdin);
-    const command = inputContract(runCommandSchema, omitUndefined({
+    const command = inputContract(cellRunCommandSchema, omitUndefined({
       program,
       args,
       cwd: options.cwd,

@@ -250,3 +250,34 @@ test('Cell.exec and Cell.run support hybrid celld options, celld execution metad
 
   assert.equal(requests.length, countBefore);
 });
+
+test('Cell.run accepts dotted and path native program names matching the celld-ts server', async () => {
+  const seenPrograms = [];
+  const fetchMock = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (path === '/api/compute/v1/environments/env_native') {
+      return Response.json({
+        engine: 'celld-ts',
+        id: 'env_native',
+        settings: { compute: 'small', backend: 'native', isolation: 'sandbox' },
+        status: 'active',
+      });
+    }
+    if (path === '/api/compute/v1/environments/env_native/run') {
+      seenPrograms.push(body.program);
+      return Response.json(execResult);
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+
+  const client = new Putered({ apiKey: 'test_key_0123456789abcdef0123456789', fetch: fetchMock });
+  const cell = await client.connect('env_native');
+  await cell.run('python3.12', ['-V']);
+  await cell.run('g++', ['--version']);
+  await cell.run('/bin/sh', ['-c', 'echo hi']);
+  assert.deepEqual(seenPrograms, ['python3.12', 'g++', '/bin/sh']);
+  await assert.rejects(cell.run('', []), { code: 'INVALID_INPUT' });
+  await assert.rejects(cell.run('bad\0prog', []), { code: 'INVALID_INPUT' });
+});
+
