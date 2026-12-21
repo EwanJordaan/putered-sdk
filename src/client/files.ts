@@ -92,23 +92,43 @@ export class EnvironmentFiles {
       throw new PuteredError("Expected a binary file response.", "PROTOCOL_ERROR");
     }
     const body = response.body;
-    async function* chunks() {
-      let size = 0;
-      const reader = body.getReader();
-      try {
-        for (;;) {
-          signal?.throwIfAborted();
-          const { value, done } = await reader.read();
-          if (done) break;
-          checkSize(size += value.byteLength, path, "read");
-          yield value;
-        }
-      } finally { await reader.cancel().catch(() => undefined); }
+    const rawLength = response.headers.get("content-length");
+    if (rawLength !== null) {
+      const declared = Number(rawLength);
+      if (Number.isFinite(declared) && declared > MAX_BYTES) {
+        await body.cancel().catch(() => undefined);
+        checkSize(declared, path, "read");
+      }
     }
-    if (format === "stream") return Readable.from(chunks(), { objectMode: false, signal });
+    if (format === "stream") {
+      async function* chunks() {
+        let size = 0;
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            signal?.throwIfAborted();
+            const { value, done } = await reader.read();
+            if (done) break;
+            checkSize(size += value.byteLength, path, "read");
+            yield value;
+          }
+        } finally { await reader.cancel().catch(() => undefined); }
+      }
+      return Readable.from(chunks(), { objectMode: false, signal });
+    }
     const parts: Uint8Array[] = [];
-    for await (const chunk of chunks()) parts.push(chunk);
-    const result = parts.length === 1 ? toBuffer(parts[0]) : Buffer.concat(parts);
+    let size = 0;
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const { value, done } = await reader.read();
+        if (done) break;
+        checkSize(size += value.byteLength, path, "read");
+        parts.push(value);
+      }
+    } finally { await reader.cancel().catch(() => undefined); }
+    const result = parts.length === 1 ? toBuffer(parts[0]) : Buffer.concat(parts, size);
     return format === "bytes" ? result : result.toString("utf8");
   }
   private async send(op: "write" | "append", path: string, content: FileContent, options: Options) {
