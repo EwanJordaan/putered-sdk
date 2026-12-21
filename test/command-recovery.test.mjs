@@ -238,3 +238,86 @@ test('cancelling the last waiter stops its fetch and allows a fresh wait', async
   assert.equal((await handle.wait()).stdout, 'ok');
   assert.equal(polls, 2);
 });
+
+test('CommandHandle.wait clears rejected poll immediately for microtask retries and preserves error metadata', async () => {
+  let polls = 0;
+  const sdk = client(async (url, init) => {
+    if (init.method === 'POST') return Response.json({ jobId, state: 'running', commandPath: path });
+    if (!url.includes('/commands/')) return Response.json(record);
+    if (++polls === 1) {
+      return Response.json({ error: 'missing file', code: 'FILE_NOT_FOUND', path: 'foo.txt', operation: 'read' }, { status: 404 });
+    }
+    return Response.json(snapshot(0, []));
+  });
+  const env = await sdk.environments.connect(id);
+  const handle = await env.run('node', [], { detached: true });
+
+  const first = handle.wait();
+  const second = handle.wait();
+  let retriedResult;
+  const firstHandled = first.catch(error => {
+    assert.equal(error.code, 'FILE_NOT_FOUND');
+    assert.equal(error.path, 'foo.txt');
+    assert.equal(error.operation, 'read');
+    assert.equal(error.environmentId, id);
+    assert.equal(error.commandId, jobId);
+    // Retry immediately in microtask while second waiter's finally has not run yet
+    return handle.wait().then(res => { retriedResult = res; });
+  });
+  await Promise.all([firstHandled, assert.rejects(second, { code: 'FILE_NOT_FOUND' })]);
+  assert.equal(retriedResult.stdout, 'ok');
+  assert.equal(polls, 2);
+});
+
+test('aborting wait on a detached handle with stdout sink cancels outputPump without killing remote command', async () => {
+  let pumpSignal;
+  let kills = 0;
+  let polls = 0;
+  const sdk = client(async (url, init) => {
+    if (url.endsWith('/signal')) {
+      kills++;
+      return Response.json(snapshot(0, []));
+    }
+    if (init.method === 'POST') return Response.json({ jobId, state: 'running', commandPath: path });
+    if (!url.includes('/commands/')) return Response.json(record);
+    if (++polls === 1) {
+      pumpSignal = init.signal;
+      return new Promise((_, reject) => pumpSignal.addEventListener('abort', () => reject(pumpSignal.reason), { once: true }));
+    }
+    return Response.json(snapshot(0, []));
+  });
+  const env = await sdk.environments.connect(id);
+  const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
+  const handle = await env.run('node', [], { detached: true, stdout: sink });
+  const controller = new AbortController();
+  const waiting = handle.wait({ signal: controller.signal });
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  assert.ok(pumpSignal.aborted, 'detached outputPump fetch signal must abort when wait aborts');
+  assert.equal(kills, 0, 'aborting wait must not kill remote command');
+  assert.equal((await handle.wait()).stdout, 'ok');
+  assert.equal(polls, 2);
+});
+
+test('idempotent resubmission accepts completed and failed command tickets', async () => {
+  for (const state of ['completed', 'failed']) {
+    const sdk = client(async (url, init) => {
+      if (init.method === 'POST') return Response.json({ jobId, state, commandPath: path });
+      if (!url.includes('/commands/')) return Response.json(record);
+      return Response.json(state === 'completed'
+        ? snapshot(0, [])
+        : snapshot(0, [], { state: 'failed', httpStatus: 500, error: 'boom', result: { error: 'boom', code: 'EXECUTION_FAILED' } }));
+    });
+    const env = await sdk.environments.connect(id);
+    if (state === 'completed') {
+      assert.equal((await env.exec('echo ok', { requestId: jobId })).stdout, 'ok');
+      const handle = await env.run('echo', ['ok'], { detached: true, requestId: jobId });
+      assert.equal((await handle.wait()).stdout, 'ok');
+    } else {
+      await assert.rejects(env.exec('false', { requestId: jobId }), { code: 'EXECUTION_FAILED' });
+      const handle = await env.run('false', [], { detached: true, requestId: jobId });
+      await assert.rejects(handle.wait(), { code: 'EXECUTION_FAILED' });
+    }
+  }
+});
+

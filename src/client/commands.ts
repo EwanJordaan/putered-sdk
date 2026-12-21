@@ -19,7 +19,7 @@ export const snapshotSchema = commandJobBaseSchema.extend({
 });
 type CommandSnapshot = z.infer<typeof snapshotSchema>;
 
-export const commandTicketSchema = z.object({ jobId: z.string().uuid(), state: z.literal("running"), phase: z.enum(["queued", "running"]).optional(), commandPath: z.string().optional() });
+export const commandTicketSchema = z.object({ jobId: z.string().uuid(), state: z.enum(["running", "completed", "failed"]), phase: z.enum(["queued", "running"]).optional(), commandPath: z.string().optional() });
 export type OutputChunk = { stream: "stdout" | "stderr"; data: string };
 export type OutputBytesChunk = { stream: "stdout" | "stderr"; data: Uint8Array };
 export interface LogOptions { signal?: AbortSignal; acceptTruncation?: boolean }
@@ -72,6 +72,7 @@ export class CommandHandle {
   private logsActive = false;
   private abortCleanup?: () => void;
   private outputPump?: Promise<void>;
+  private outputPumpController?: AbortController;
   private polling?: { controller: AbortController; done: Promise<void>; readers: number };
   constructor(private readonly transport: Transport, readonly environmentId: string, id: string, private readonly path: string,
     private readonly program?: string, historyLost = false, nextInputSequence = 0, stdinOpen?: boolean, cursor = 0) {
@@ -86,7 +87,10 @@ export class CommandHandle {
   get result(): CommandResult | undefined { return this._result; }
   recordInputFailure(error: unknown): void { this.inputFailure = error; }
   recordOutputFailure(error: unknown): void { this.outputFailure = error; }
-  trackOutputPump(pump: Promise<void>): void { this.outputPump = pump; }
+  trackOutputPump(pump: Promise<void>, controller?: AbortController): void {
+    this.outputPump = pump;
+    this.outputPumpController = controller;
+  }
   setAbortCleanup(cleanup: () => void): void { this.abortCleanup = cleanup; }
   private finish(): void { this.abortCleanup?.(); this.abortCleanup = undefined; }
   async hasFinished(): Promise<boolean> {
@@ -149,7 +153,11 @@ export class CommandHandle {
     signal?.throwIfAborted();
     if (!this._result && !this.polling) {
       const controller = new AbortController();
-      this.polling = { controller, done: this.collect(controller.signal), readers: 0 };
+      const poll = { controller, done: this.collect(controller.signal), readers: 0 };
+      this.polling = poll;
+      void poll.done.finally(() => {
+        if (this.polling === poll) this.polling = undefined;
+      }).catch(() => undefined);
     }
     const poll = this.polling;
     if (poll) {
@@ -164,13 +172,20 @@ export class CommandHandle {
         })]);
       } catch (error) {
         if (error instanceof PuteredError)
-          throw new PuteredError(error.message, error.code, { status: error.status, cause: error,
-            environmentId: this.environmentId, commandId: this.id });
+          throw new PuteredError(error.message, error.code, {
+            status: error.status,
+            cause: error,
+            environmentId: this.environmentId,
+            commandId: this.id,
+            requestId: error.requestId,
+            path: error.path,
+            operation: error.operation,
+          });
         throw error;
       } finally {
         if (abort) signal!.removeEventListener("abort", abort);
         if (--poll.readers === 0) {
-          this.polling = undefined;
+          if (this.polling === poll) this.polling = undefined;
           poll.controller.abort();
         }
       }
@@ -182,7 +197,32 @@ export class CommandHandle {
     return result;
   }
   private async collect(signal: AbortSignal): Promise<void> {
-    if (this.outputPump) await this.outputPump;
+    if (this.outputPump) {
+      const pump = this.outputPump;
+      const controller = this.outputPumpController;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([pump, new Promise<never>((_, reject) => {
+          onAbort = () => {
+            controller?.abort(signal.reason);
+            if (this.outputPump === pump) {
+              this.outputPump = undefined;
+              this.outputPumpController = undefined;
+            }
+            reject(signal.reason);
+          };
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        })]);
+      } finally {
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+      }
+      if (this.outputPump === pump) {
+        this.outputPump = undefined;
+        this.outputPumpController = undefined;
+      }
+    }
+    signal.throwIfAborted();
     if (this.inputFailure !== undefined) throw this.inputFailure;
     if (this.outputFailure !== undefined) throw this.outputFailure;
     while (!this._result) {
@@ -265,6 +305,55 @@ export async function loadCommandHandle(transport: Transport, environmentId: str
   transport.rememberCommandPath(environmentId, id, path);
   return new CommandHandle(transport, environmentId, id, path, value.program, value.reset === true,
     value.nextSequence ?? 0, value.stdinOpen, cursor);
+}
+
+export async function startDetachedCommand(
+  transport: Transport,
+  environmentId: string,
+  input: Record<string, unknown> & { requestId?: string },
+  options: {
+    detached?: boolean;
+    stdin?: string | Uint8Array | Readable | true;
+    stdout?: Writable;
+    stderr?: Writable;
+    signal?: AbortSignal;
+    requestId?: string;
+  },
+): Promise<CommandHandle> {
+  const ticket = await transport.submitCommand(environmentId, "run", commandTicketSchema, input, options.signal);
+  const path = registerCommandTicket(transport, environmentId, ticket, input.requestId);
+  const handle = new CommandHandle(transport, environmentId, ticket.jobId, path, input.program as string,
+    false, 0, input.stdinOpen === true);
+  let outputController: AbortController | undefined;
+  if (options.signal) {
+    if (options.signal.aborted) {
+      await handle.kill("SIGKILL").catch(() => undefined);
+      throw new PuteredError("Command cancelled after submission.", "CANCELLED", {
+        environmentId, commandId: ticket.jobId, requestId: options.requestId,
+      });
+    }
+    const abort = () => {
+      outputController?.abort(options.signal?.reason);
+      void handle.kill("SIGKILL").catch(() => undefined);
+    };
+    options.signal.addEventListener("abort", abort, { once: true });
+    handle.setAbortCleanup(() => options.signal?.removeEventListener("abort", abort));
+  }
+  if (options.detached && options.stdin instanceof Readable) {
+    void pumpCommandInput(handle, options.stdin).catch(error => handle.recordInputFailure(error));
+  }
+  if (options.detached && (options.stdout || options.stderr)) {
+    outputController = new AbortController();
+    const controller = outputController;
+    const outputPump = pumpCommandOutput(handle, options.stdout, options.stderr, controller.signal)
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        handle.recordOutputFailure(error);
+        return handle.kill("SIGKILL").catch(() => undefined);
+      });
+    handle.trackOutputPump(outputPump, controller);
+  }
+  return handle;
 }
 
 export async function pipeCommand(handle: CommandHandle, options: { stdin?: string | Uint8Array | Readable | true;

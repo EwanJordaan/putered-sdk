@@ -1,7 +1,12 @@
-# Experimental cell client
+# @putered/sdk
 
-Use this prerelease with the matching `experiment/celld-ts` server and gateway.
-Set `PUTERED_API_KEY` in the server process.
+TypeScript SDK for [Putered](https://putered.com). Create persistent Linux environments, run commands or typed tools, and reconnect to saved workspaces by ID.
+
+Requires Node.js 22.13+ and an API key from the [Putered console](https://putered.com).
+
+## Experimental cell client (`@putered/sdk/celld`)
+
+This branch also ships a prerelease cell client for the matching `experiment/celld-ts` server and gateway. Set `PUTERED_API_KEY` in your server process (never in browser code) and install the branch directly:
 
 ```sh
 npm install github:EwanJordaan/putered-sdk#experiment/celld-ts
@@ -12,30 +17,24 @@ import { Putered } from '@putered/sdk/celld';
 
 const client = new Putered({ defaults: { timeoutMs: 30_000 } });
 const cell = await client.create({ name: 'demo', compute: 'small', isolation: 'sandbox' });
+
 await cell.files.write('hello.txt', 'Hello from Putered');
 console.log((await cell.exec('cat hello.txt')).stdout);
+console.log((await cell.run('node', ['-v'], { compute: 'medium' })).stdout);
+
 await cell.stop();
 const reopened = await client.connect(cell.id);
 await reopened.resume();
 console.log(await reopened.files.read('hello.txt'));
+
+const cells = await client.list();
 ```
 
-Creation accepts flat `name`, `env`, `timeoutMs`, `backend`, `isolation` and `compute`.
-Creation options override client defaults by field. The `env` object replaces the default map.
-Read the saved configuration with `cell.settings`. The client also exposes `cell.run`, `getCommand` and `delete`.
-The experimental server supports static stdin. Configure compute at creation time.
+- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `isolation`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `cell.settings`.
+- **Commands, files, and lifecycle:** `cell.exec()` and `cell.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, and static `stdin` (string or `Uint8Array`), alongside `cell.files.*`, `cell.getCommand()`, `cell.stop()`, `cell.resume()`, `cell.delete()`, and `client.list()`.
+- **Hosted previews vs. direct servers:** Billing is not yet wired for the experimental server, so hosted cells run as unmetered previews restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct experimental servers additionally support `'trusted'` isolation, the `'celld'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
 
-The experimental server lacks billing support. Hosted cells are limited to unmetered previews.
-They require sandbox isolation and accept auto, small, medium or explicit hosted sizes
-such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct experimental servers additionally support
-trusted cells, the celld backend, and nano, large and xlarge presets. Trusted mode is for
-trusted code only. Use the standard entry point below for the original server API.
-
-# @putered/sdk
-
-TypeScript SDK for [Putered](https://putered.com). Create persistent Linux environments, run commands or typed tools, and reconnect to saved workspaces by ID.
-
-Requires Node.js 22.13+ and an API key from the [Putered console](https://putered.com).
+For the standard server API, use the default `@putered/sdk` entry point below.
 
 ## Installation
 
@@ -138,6 +137,7 @@ Configure defaults in `putered.config.json` in your working directory:
 ## Exports
 
 - `@putered/sdk` — `Putered`, `Environment`, `CommandHandle`, `TerminalSession`, `CommandError`, `PuteredError`
+- `@putered/sdk/celld` — experimental `Putered`, `Cell`, `CommandHandle`, `CommandError`, `PuteredError`, and workspace file helpers
 - `@putered/sdk/plugins` — `definePlugin`, `defineTool`, `defineAsset`
 - `@putered/sdk/packaging` — runtime artifact helpers
 - `@putered/sdk/build` — `buildPlugin` (requires optional `esbuild` and `typescript`)

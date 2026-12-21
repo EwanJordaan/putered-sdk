@@ -1,22 +1,252 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Readable, Writable } from 'node:stream';
 import { Putered } from '@putered/sdk/celld';
+
+const execResult = {
+  stdout: 'ok\n',
+  stdoutBase64: Buffer.from('ok\n').toString('base64'),
+  stderr: '',
+  exitCode: 0,
+  durationMs: 4,
+  hostDurationMs: 6,
+  epoch: 3,
+  durableSeq: 12,
+  isolateId: 'iso_123',
+  execution: {
+    tier: 'celld',
+    computeMode: 'preset',
+    preset: 'medium',
+    reservedVcpu: 1,
+    reservedMemoryMiB: 1024,
+    strictReserve: true,
+    host: 'host-a',
+    workerId: 'worker-1',
+    queueWaitMs: 1.5,
+    planReason: 'warm-isolate',
+  },
+};
 
 test('cell settings are flat, checked, and private when logged', async () => {
   let calls = 0;
-  const client = new Putered({ apiKey: 'z'.repeat(32), defaults: { timeoutMs: 500, compute: 'nano' },
+  const client = new Putered({
+    apiKey: 'z'.repeat(32),
+    defaults: { timeoutMs: 500, compute: 'nano' },
     fetch: async (_, init) => {
       calls++;
       const body = JSON.parse(init.body);
-      assert.deepEqual(body, { engine: 'celld-ts', name: 'test', settings: {
-        compute: 'small', timeoutMs: 500, env: { SECRET: 'hidden-value' },
-      } });
+      assert.deepEqual(body, {
+        engine: 'celld-ts',
+        name: 'test',
+        settings: {
+          compute: 'small',
+          timeoutMs: 500,
+          env: { SECRET: 'hidden-value' },
+        },
+      });
       return Response.json({ ...body, id: 'env_test', status: 'active' });
-    } });
+    },
+  });
   const cell = await client.create({ name: 'test', compute: 'small', env: { SECRET: 'hidden-value' } });
   assert.equal(cell.settings.compute, 'small');
   assert.ok(!JSON.stringify(cell).includes('hidden-value'));
   await assert.rejects(client.create({ isolation: 'sandbox', backend: 'celld' }), { code: 'INVALID_INPUT' });
   await assert.rejects(client.create({ settings: {} }), { code: 'INVALID_INPUT' });
   assert.equal(calls, 1);
+});
+
+test('cell create/connect/list/stop/resume handle undefined defaults, optional id, 128-char names, additive settings and server compute forms', async () => {
+  const longName = 'n'.repeat(128);
+  const requests = [];
+  const client = new Putered({
+    apiKey: 'z'.repeat(32),
+    defaults: { timeoutMs: 15_000, compute: 'auto' },
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init.method, path, body });
+      if (init.method === 'POST' && path.endsWith('/environments')) {
+        assert.equal(body.id, 'cell_custom');
+        assert.equal(body.name, longName);
+        assert.equal(body.settings.timeoutMs, 15_000);
+        assert.equal(body.settings.compute, 'auto');
+        return Response.json({
+          engine: 'celld-ts',
+          id: body.id,
+          name: body.name,
+          status: 'active',
+          createdAt: '2026-01-01T00:00:00Z',
+          settings: {
+            compute: { mode: 'auto' },
+            timeoutMs: 15_000,
+            serverAdditiveFlag: true,
+          },
+        });
+      }
+      if (init.method === 'POST' && path.endsWith('/cell_custom/stop')) {
+        return Response.json({
+          engine: 'celld-ts',
+          id: 'cell_custom',
+          name: '  server-updated-name  ',
+          status: 'stopped',
+          settings: { compute: { preset: 'small' }, timeoutMs: 20_000, stoppedNote: 'saved' },
+        });
+      }
+      if (init.method === 'POST' && path.endsWith('/cell_custom/resume')) {
+        return Response.json({
+          engine: 'celld-ts',
+          id: 'cell_custom',
+          name: 'resumed-name',
+          status: 'active',
+          settings: { compute: { vcpu: 0.5, memoryMiB: 512 }, timeoutMs: 25_000 },
+        });
+      }
+      if (init.method === 'GET' && path.endsWith('/environments')) {
+        return Response.json({
+          environments: [
+            { engine: 'celld-ts', id: 'cell_custom', name: '  untrimmed  ', status: 'active', settings: { compute: { preset: 'large' }, extra: 1 } },
+          ],
+        });
+      }
+      if (init.method === 'GET' && path.endsWith('/environments/cell_custom')) {
+        return Response.json({
+          engine: 'celld-ts',
+          id: 'cell_custom',
+          name: '  untrimmed  ',
+          status: 'active',
+          settings: { compute: { mode: 'auto' } },
+        });
+      }
+      throw new Error(`Unexpected request: ${init.method} ${path}`);
+    },
+  });
+
+  const cell = await client.create({ id: 'cell_custom', name: longName, timeoutMs: undefined });
+  assert.equal(cell.id, 'cell_custom');
+  assert.equal(cell.name, longName);
+  assert.equal(cell.settings.timeoutMs, 15_000);
+  assert.deepEqual(cell.settings.compute, { mode: 'auto' });
+  assert.equal(cell.settings.serverAdditiveFlag, true);
+
+  await cell.stop();
+  assert.equal(cell.status, 'stopped');
+  assert.equal(cell.name, '  server-updated-name  ');
+  assert.deepEqual(cell.settings.compute, { preset: 'small' });
+  assert.equal(cell.settings.timeoutMs, 20_000);
+
+  await cell.resume();
+  assert.equal(cell.status, 'active');
+  assert.equal(cell.name, 'resumed-name');
+  assert.deepEqual(cell.settings.compute, { vcpu: 0.5, memoryMiB: 512 });
+
+  const listed = await client.list();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, 'cell_custom');
+  assert.equal(listed[0].name, '  untrimmed  ');
+
+  const connected = await client.connect('cell_custom');
+  assert.equal(connected.name, '  untrimmed  ');
+
+  await assert.rejects(client.create({ name: 'x'.repeat(129) }), { code: 'INVALID_INPUT' });
+});
+
+test('Cell.exec and Cell.run support hybrid celld options, celld execution metadata, and reject invalid/legacy options', async () => {
+  const requests = [];
+  const jobId = '6ab8dedc-1c8b-4eed-ae76-c0a9a462bb11';
+  const client = new Putered({
+    apiKey: 'z'.repeat(32),
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init.method, url, path, body });
+      if (init.method === 'POST' && path.endsWith('/environments')) {
+        return Response.json({
+          engine: 'celld-ts',
+          id: 'env_hybrid',
+          status: 'active',
+          settings: { isolation: 'sandbox' },
+        });
+      }
+      if (path.endsWith('/exec') || path.endsWith('/run')) {
+        if (url.includes('async=1')) {
+          return Response.json({ jobId, state: 'completed', commandPath: `/environments/env_hybrid/commands/${jobId}` });
+        }
+        return Response.json(execResult);
+      }
+      if (path.endsWith(`/commands/${jobId}`)) {
+        return Response.json({
+          id: jobId,
+          environmentId: 'env_hybrid',
+          state: 'completed',
+          createdAt: 1,
+          cursor: 3,
+          output: [{ stream: 'stdout', data: Buffer.from('ok\n').toString('base64') }],
+          httpStatus: 200,
+          result: execResult,
+        });
+      }
+      throw new Error(`Unexpected request: ${init.method} ${url}`);
+    },
+  });
+
+  const cell = await client.create({ isolation: 'sandbox' });
+
+  const execRes = await cell.exec('cat', {
+    compute: { preset: 'medium' },
+    backend: 'celld',
+    isolation: 'trusted',
+    cwd: '/workspace/app',
+    env: { NODE_ENV: 'test' },
+    stdin: 'hello',
+    timeoutMs: 5_000,
+    queueTimeoutMs: 2_000,
+  });
+  assert.equal(execRes.stdout, 'ok\n');
+  assert.equal(execRes.epoch, 3);
+  assert.equal(execRes.durableSeq, 12);
+  assert.equal(execRes.isolateId, 'iso_123');
+  assert.equal(execRes.execution?.tier, 'celld');
+  assert.equal(execRes.execution?.planReason, 'warm-isolate');
+  assert.deepEqual(requests.at(-1).body, {
+    command: 'cat',
+    compute: { preset: 'medium' },
+    backend: 'celld',
+    isolation: 'trusted',
+    cwd: '/workspace/app',
+    env: { NODE_ENV: 'test' },
+    stdinBase64: Buffer.from('hello').toString('base64'),
+    timeoutMs: 5_000,
+    queueTimeoutMs: 2_000,
+  });
+
+  const streamed = [];
+  const sink = new Writable({ write(chunk, _enc, cb) { streamed.push(Buffer.from(chunk)); cb(); } });
+  const runRes = await cell.run('node', ['-e', 'console.log("ok")'], {
+    compute: { vcpu: 1, memoryMiB: 1024 },
+    backend: 'native',
+    isolation: 'sandbox',
+    stdin: new Uint8Array([1, 2, 3]),
+    stdout: sink,
+    requestId: jobId,
+  });
+  assert.equal(runRes.stdout, 'ok\n');
+  assert.equal(Buffer.concat(streamed).toString('utf8'), 'ok\n');
+
+  const countBefore = requests.length;
+  // celld + sandbox rejected both explicitly and via cell default isolation
+  await assert.rejects(cell.exec('pwd', { backend: 'celld', isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(cell.exec('pwd', { backend: 'celld' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(cell.run('node', [], { backend: 'celld', isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(cell.run('node', [], { backend: 'celld' }), { code: 'INVALID_INPUT' });
+
+  // Legacy options rejected with clear INVALID_INPUT errors
+  await assert.rejects(cell.exec('pwd', { resources: { cpu: 1 } }), { code: 'INVALID_INPUT', message: /compute/ });
+  await assert.rejects(cell.run('node', [], { resources: { memoryMiB: 512 } }), { code: 'INVALID_INPUT', message: /compute/ });
+  await assert.rejects(cell.exec('pwd', { sudo: true }), { code: 'INVALID_INPUT', message: /sudo/ });
+  await assert.rejects(cell.run('node', [], { sudo: true }), { code: 'INVALID_INPUT', message: /sudo/ });
+  await assert.rejects(cell.run('node', [], { stdin: true, detached: true }), { code: 'INVALID_INPUT', message: /static/i });
+  await assert.rejects(cell.run('node', [], { stdin: Readable.from(['x']) }), { code: 'INVALID_INPUT', message: /static/i });
+  await assert.rejects(cell.exec('pwd', { stdin: Readable.from(['x']) }), { code: 'INVALID_INPUT', message: /static/i });
+
+  assert.equal(requests.length, countBefore);
 });

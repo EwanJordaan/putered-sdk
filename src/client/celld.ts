@@ -1,34 +1,196 @@
+import { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { PuteredError } from "../errors.js";
 import { environmentVariablesSchema } from "../outbound-policy.js";
+import { runCommandSchema } from "../tool-contract.js";
 import { canonical } from "../tool-definition.js";
-import { Environment } from "./environment.js";
+import { commandResult, type CommandResult } from "./command-output.js";
+import {
+  CommandHandle, loadCommandHandle, pipeCommand, startDetachedCommand, type GetCommandOptions,
+} from "./commands.js";
+import { asyncExecution } from "./execution.js";
+import { EnvironmentFiles } from "./files.js";
 import { inputContract } from "./input-contract.js";
+import { execResultSchema } from "./responses.js";
 import { Transport } from "./transport.js";
 
 export { PuteredError, ERROR_CODES } from "../errors.js";
+export type { ErrorCode } from "../errors.js";
 export { CommandError } from "./command-output.js";
+export type { CommandResult } from "./command-output.js";
 export { CommandHandle } from "./commands.js";
+export type { CommandSignal, OutputChunk, OutputBytesChunk, LogOptions, GetCommandOptions } from "./commands.js";
 export * from "./files.js";
 
-const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
-const name = z.string().trim().min(1).max(100);
-const settings = z.strictObject({
-  compute: z.union([
-    z.enum(["auto", "nano", "small", "medium", "large", "xlarge"]),
-    z.strictObject({ vcpu: z.number().min(0.1).max(16), memoryMiB: z.int().min(64).max(16384) }),
-  ]).optional(),
-  backend: z.enum(["auto", "celld", "native"]).optional(),
-  isolation: z.enum(["trusted", "sandbox"]).optional(),
+const idSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+const nameInputSchema = z.string().trim().min(1).max(128);
+const nameResponseSchema = z.string().min(1).max(128);
+const computePresetSchema = z.enum(["nano", "small", "medium", "large", "xlarge"]);
+const backendSchema = z.enum(["auto", "celld", "native"]);
+const isolationSchema = z.enum(["trusted", "sandbox"]);
+const timeoutSchema = z.int().min(1).max(300000);
+
+const computeInputSchema = z.union([
+  z.literal("auto"),
+  computePresetSchema,
+  z.strictObject({ mode: z.literal("auto") }),
+  z.strictObject({ preset: computePresetSchema }),
+  z.strictObject({ vcpu: z.number().min(0.1).max(16), memoryMiB: z.int().min(64).max(16384) }),
+]);
+
+const computeResponseSchema = z.union([
+  z.literal("auto"),
+  computePresetSchema,
+  z.object({ mode: z.literal("auto") }),
+  z.object({ preset: computePresetSchema }),
+  z.object({ vcpu: z.number().positive(), memoryMiB: z.number().positive() }),
+]);
+
+const settingsInputSchema = z.strictObject({
+  compute: computeInputSchema.optional(),
+  backend: backendSchema.optional(),
+  isolation: isolationSchema.optional(),
   env: environmentVariablesSchema.optional(),
-  timeoutMs: z.int().min(1).max(300000).optional(),
+  timeoutMs: timeoutSchema.optional(),
 });
-const create = settings.extend({ name: name.optional() });
-const record = z.object({ engine: z.literal("celld-ts"), id, name: name.optional(), settings,
-  status: z.enum(["active", "stopped"]) });
-export type CellSettings = z.input<typeof settings>;
-export type CellOptions = z.input<typeof create>;
+
+const createInputSchema = settingsInputSchema.extend({
+  id: idSchema.optional(),
+  name: nameInputSchema.optional(),
+});
+
+const settingsResponseSchema = z.looseObject({
+  compute: computeResponseSchema.optional(),
+  backend: backendSchema.optional(),
+  isolation: isolationSchema.optional(),
+  env: environmentVariablesSchema.optional(),
+  timeoutMs: timeoutSchema.optional(),
+});
+
+const recordSchema = z.object({
+  engine: z.literal("celld-ts"),
+  id: idSchema,
+  name: nameResponseSchema.optional(),
+  settings: settingsResponseSchema.default({}),
+  status: z.enum(["active", "stopped"]),
+});
+
+const listResponseSchema = z.union([
+  z.array(recordSchema),
+  z.object({ environments: z.array(recordSchema) }).transform(value => value.environments),
+]);
+
+const commandMetaSchema = z.strictObject({
+  compute: computeInputSchema.optional(),
+  backend: backendSchema.optional(),
+  isolation: isolationSchema.optional(),
+  timeoutMs: timeoutSchema.optional(),
+  queueTimeoutMs: timeoutSchema.optional(),
+});
+
+const execPayloadSchema = commandMetaSchema.extend({
+  cwd: runCommandSchema.shape.cwd,
+  env: environmentVariablesSchema.optional(),
+  stdinBase64: runCommandSchema.shape.stdinBase64,
+});
+
+export type CellCompute = z.input<typeof computeInputSchema>;
+export type CellBackend = z.input<typeof backendSchema>;
+export type CellIsolation = z.input<typeof isolationSchema>;
+export type CellSettings = z.input<typeof settingsInputSchema>;
+export type CellOptions = z.input<typeof createInputSchema>;
+export type CellRecordSettings = z.output<typeof settingsResponseSchema>;
+export type CellExecResult = CommandResult;
+
+export interface CellExecOptions {
+  compute?: CellCompute;
+  backend?: CellBackend;
+  isolation?: CellIsolation;
+  cwd?: string;
+  env?: Readonly<Record<string, string>>;
+  stdin?: string | Uint8Array;
+  timeoutMs?: number;
+  queueTimeoutMs?: number;
+  async?: boolean;
+  check?: boolean;
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
+export interface CellRunOptions extends CellExecOptions {
+  stdout?: Writable;
+  stderr?: Writable;
+  detached?: boolean;
+}
+
 type Request = { signal?: AbortSignal };
+
+const execKeys = [
+  "compute", "backend", "isolation", "cwd", "env", "stdin",
+  "timeoutMs", "queueTimeoutMs", "async", "check", "requestId", "signal",
+];
+const runKeys = [...execKeys, "stdout", "stderr", "detached"];
+
+function omitUndefined<T extends Record<string, unknown>>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
+}
+
+function normalizeCompute(value: unknown): unknown {
+  if (value === "auto" || (typeof value === "object" && value !== null && (value as { mode?: unknown }).mode === "auto"))
+    return "auto";
+  if (typeof value === "object" && value !== null && typeof (value as { preset?: unknown }).preset === "string")
+    return (value as { preset: string }).preset;
+  return value;
+}
+
+function assertBackendIsolation(backend?: CellBackend, isolation?: CellIsolation): void {
+  if (backend === "celld" && isolation === "sandbox")
+    throw new PuteredError("Sandbox isolation requires the native backend.", "INVALID_INPUT");
+}
+
+function recoveryOptions(options: { requestId?: string; async?: boolean }): { requestId?: string } {
+  if (options.requestId === undefined) return {};
+  if (!z.string().uuid().safeParse(options.requestId).success || options.requestId !== options.requestId.toLowerCase())
+    throw new PuteredError("requestId must be a lowercase UUID.", "INVALID_INPUT");
+  if (options.async === false) throw new PuteredError("requestId requires async execution.", "INVALID_INPUT");
+  return { requestId: options.requestId };
+}
+
+function validateCellCommandOptions(method: "exec" | "run", options: Record<string, unknown>): void {
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
+  if ("resources" in options)
+    throw new PuteredError("Cell commands use compute instead of resources.", "INVALID_INPUT");
+  if ("sudo" in options)
+    throw new PuteredError("sudo is not supported on Cell commands.", "INVALID_INPUT");
+  const keys = method === "run" ? runKeys : execKeys;
+  const unknown = Object.keys(options).filter(key => !keys.includes(key));
+  if (unknown.length)
+    throw new PuteredError(`Unsupported ${method} options: ${unknown.join(", ")}.`, "INVALID_INPUT");
+  if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
+    throw new PuteredError("signal must be an AbortSignal.", "INVALID_INPUT");
+  const booleans = method === "run" ? ["async", "check", "detached"] : ["async", "check"];
+  for (const flag of booleans)
+    if (options[flag] !== undefined && typeof options[flag] !== "boolean")
+      throw new PuteredError(`${flag} must be a boolean.`, "INVALID_INPUT");
+  if (options.stdin === true || options.stdin instanceof Readable)
+    throw new PuteredError("Cell commands only support static string or Uint8Array stdin.", "INVALID_INPUT");
+  if (options.stdin !== undefined && typeof options.stdin !== "string" && !(options.stdin instanceof Uint8Array))
+    throw new PuteredError("stdin must be a string or Uint8Array.", "INVALID_INPUT");
+  if (method === "run") {
+    for (const sink of [options.stdout, options.stderr])
+      if (sink !== undefined && !(sink instanceof Writable))
+        throw new PuteredError("stdout and stderr must be writable streams.", "INVALID_INPUT");
+  }
+}
+
+function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
+  if (stdin === undefined) return undefined;
+  const bytes = Buffer.from(stdin);
+  if (bytes.byteLength > 64 * 1024)
+    throw new PuteredError("Static stdin exceeds 64 KiB.", "PAYLOAD_TOO_LARGE");
+  return bytes.toString("base64");
+}
 
 /** Persistent cell client for the experiment/celld-ts server. */
 export class Putered {
@@ -36,61 +198,143 @@ export class Putered {
   readonly #defaults: CellSettings;
   constructor({ apiKey = process.env.PUTERED_API_KEY, defaults = {}, fetch: fetcher = fetch }:
     { apiKey?: string; defaults?: CellSettings; fetch?: typeof fetch } = {}) {
-    if (typeof apiKey !== "string" || apiKey.length < 32) throw new PuteredError("A valid Putered API key is required.", "INVALID_INPUT");
-    this.#defaults = inputContract(settings, defaults);
+    if (typeof apiKey !== "string" || apiKey.length < 32)
+      throw new PuteredError("A valid Putered API key is required.", "INVALID_INPUT");
+    this.#defaults = omitUndefined(inputContract(settingsInputSchema, defaults));
     this.#transport = new Transport(apiKey, fetcher);
   }
-  async create(options: CellOptions = {}, { signal }: Request = {}) {
-    const { name, ...overrides } = inputContract(create, options);
-    const selected = { ...this.#defaults, ...overrides };
-    if (selected.backend === "celld" && selected.isolation === "sandbox")
-      throw new PuteredError("Sandbox isolation requires the native backend.", "INVALID_INPUT");
-    const response = await this.#transport.request("/environments", "POST", record, {
-      engine: "celld-ts", ...(name ? { name } : {}), settings: selected,
+  async create(options: CellOptions = {}, { signal }: Request = {}): Promise<Cell> {
+    const { id: requestedId, name: requestedName, ...overrides } = inputContract(createInputSchema, options);
+    const selected = { ...this.#defaults, ...omitUndefined(overrides) };
+    assertBackendIsolation(selected.backend, selected.isolation);
+    const response = await this.#transport.request("/environments", "POST", recordSchema, {
+      engine: "celld-ts",
+      ...(requestedId ? { id: requestedId } : {}),
+      ...(requestedName ? { name: requestedName } : {}),
+      settings: selected,
     }, signal);
+    if (requestedId && response.id !== requestedId)
+      throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
+    if (requestedName && response.name !== requestedName)
+      throw new PuteredError("Environment name mismatch.", "PROTOCOL_ERROR");
     for (const key of Object.keys(selected) as (keyof CellSettings)[]) {
-      if (selected[key] !== undefined && canonical(selected[key]) !== canonical(response.settings[key] ?? null))
+      const wanted = selected[key];
+      if (wanted === undefined) continue;
+      const expected = key === "compute" ? normalizeCompute(wanted) : wanted;
+      const actual = key === "compute" ? normalizeCompute(response.settings.compute ?? null) : (response.settings[key] ?? null);
+      if (canonical(expected) !== canonical(actual))
         throw new PuteredError(`Server did not preserve ${key}.`, "PROTOCOL_ERROR");
     }
-    if (name && response.name !== name) throw new PuteredError("Environment name mismatch.", "PROTOCOL_ERROR");
     return new Cell(this.#transport, response);
   }
-  async connect(environmentId: string, { signal }: Request = {}) {
-    const key = inputContract(id, environmentId);
-    const response = await this.#transport.request(`/environments/${key}`, "GET", record.extend({ id: z.literal(key) }), undefined, signal);
+  async connect(environmentId: string, { signal }: Request = {}): Promise<Cell> {
+    const key = inputContract(idSchema, environmentId);
+    const response = await this.#transport.request(`/environments/${key}`, "GET", recordSchema.extend({ id: z.literal(key) }), undefined, signal);
     return new Cell(this.#transport, response);
+  }
+  async list({ signal }: Request = {}): Promise<Cell[]> {
+    const records = await this.#transport.request("/environments", "GET", listResponseSchema, undefined, signal);
+    return records.map(item => new Cell(this.#transport, item));
   }
 }
 
 export class Cell {
-  readonly #record: z.output<typeof record>;
+  #record: z.output<typeof recordSchema>;
   readonly #transport: Transport;
   readonly id: string;
-  readonly files: Environment["files"];
-  readonly exec: Environment["exec"];
-  readonly run: Environment["run"];
-  readonly getCommand: Environment["getCommand"];
-  readonly delete: Environment["delete"];
-  constructor(transport: Transport, info: z.output<typeof record>) {
+  readonly files: EnvironmentFiles;
+  constructor(transport: Transport, info: z.output<typeof recordSchema>) {
     this.#record = info;
     this.#transport = transport;
     this.id = info.id;
-    const env = new Environment(transport, { id: info.id, tools: [], settings: {} });
-    this.files = env.files;
-    this.exec = env.exec.bind(env);
-    this.run = env.run.bind(env);
-    this.getCommand = env.getCommand.bind(env);
-    this.delete = env.delete.bind(env);
+    this.files = new EnvironmentFiles(transport, info.id);
   }
-  get name() { return this.#record.name; }
-  get settings() { return structuredClone(this.#record.settings); }
-  get status() { return this.#record.status; }
-  private async transition(action: "stop" | "resume", { signal }: Request) {
-    const schema = record.extend({ id: z.literal(this.id), status: z.literal(action === "stop" ? "stopped" : "active") });
+  get name(): string | undefined { return this.#record.name; }
+  get settings(): CellRecordSettings { return structuredClone(this.#record.settings); }
+  get status(): "active" | "stopped" { return this.#record.status; }
+  getCommand(id: string, options: GetCommandOptions = {}): Promise<CommandHandle> {
+    return loadCommandHandle(this.#transport, this.id, id, options);
+  }
+  async exec(command: string, options: CellExecOptions = {}): Promise<CommandResult> {
+    if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 64 * 1024)
+      throw new PuteredError("Command must be nonempty and no larger than 64 KiB.", "INVALID_INPUT");
+    validateCellCommandOptions("exec", options as Record<string, unknown>);
+    const stdinBase64 = encodeStaticStdin(options.stdin);
+    const payload = inputContract(execPayloadSchema, omitUndefined({
+      compute: options.compute,
+      backend: options.backend,
+      isolation: options.isolation,
+      cwd: options.cwd,
+      env: options.env,
+      stdinBase64,
+      timeoutMs: options.timeoutMs,
+      queueTimeoutMs: options.queueTimeoutMs,
+    }));
+    assertBackendIsolation(
+      payload.backend ?? this.#record.settings.backend,
+      payload.isolation ?? this.#record.settings.isolation,
+    );
+    const input = {
+      command,
+      ...payload,
+      ...recoveryOptions(options),
+    };
+    const result = options.async || options.requestId !== undefined
+      ? await asyncExecution(this.#transport, this.id, input, options.signal, "exec", true)
+      : await this.#transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, options.signal);
+    return commandResult(result, options.check ?? true);
+  }
+  run(program: string, args: readonly string[] | undefined, options: CellRunOptions & { detached: true }): Promise<CommandHandle>;
+  run(program: string, args?: readonly string[], options?: CellRunOptions & { detached?: false | undefined }): Promise<CommandResult>;
+  run(program: string, args?: readonly string[], options?: CellRunOptions): Promise<CommandResult | CommandHandle>;
+  async run(program: string, args: readonly string[] = [], options: CellRunOptions = {}): Promise<CommandResult | CommandHandle> {
+    validateCellCommandOptions("run", options as Record<string, unknown>);
+    const stdinBase64 = encodeStaticStdin(options.stdin);
+    const command = inputContract(runCommandSchema, omitUndefined({
+      program,
+      args,
+      cwd: options.cwd,
+      env: options.env,
+      stdinBase64,
+    }));
+    const meta = inputContract(commandMetaSchema, omitUndefined({
+      compute: options.compute,
+      backend: options.backend,
+      isolation: options.isolation,
+      timeoutMs: options.timeoutMs,
+      queueTimeoutMs: options.queueTimeoutMs,
+    }));
+    assertBackendIsolation(
+      meta.backend ?? this.#record.settings.backend,
+      meta.isolation ?? this.#record.settings.isolation,
+    );
+    const input = {
+      ...command,
+      ...meta,
+      ...recoveryOptions(options),
+    };
+    const interactive = options.detached === true || options.stdout !== undefined || options.stderr !== undefined;
+    if (interactive) {
+      const handle = await startDetachedCommand(this.#transport, this.id, input, options);
+      if (options.detached) return handle;
+      const result = await pipeCommand(handle, options);
+      return commandResult(result, options.check ?? true);
+    }
+    const result = options.async || options.requestId !== undefined
+      ? await asyncExecution(this.#transport, this.id, input, options.signal, "run", true)
+      : await this.#transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
+    return commandResult(result, options.check ?? true);
+  }
+  private async transition(action: "stop" | "resume", { signal }: Request): Promise<this> {
+    const schema = recordSchema.extend({ id: z.literal(this.id), status: z.literal(action === "stop" ? "stopped" : "active") });
     const response = await this.#transport.request(`/environments/${this.id}/${action}`, "POST", schema, {}, signal);
-    this.#record.status = response.status;
+    this.#record = response;
     return this;
   }
-  stop(options: Request = {}) { return this.transition("stop", options); }
-  resume(options: Request = {}) { return this.transition("resume", options); }
+  stop(options: Request = {}): Promise<this> { return this.transition("stop", options); }
+  resume(options: Request = {}): Promise<this> { return this.transition("resume", options); }
+  delete(options: Request = {}): Promise<{ id: string; deleted: true }> {
+    return this.#transport.request(`/environments/${this.id}`, "DELETE",
+      z.object({ id: z.literal(this.id), deleted: z.literal(true) }), undefined, options.signal);
+  }
 }

@@ -49,7 +49,7 @@ export class Transport {
       body: body as unknown as BodyInit, duplex: "half",
     } as RequestInit), schema, signal);
   }
-  async putFile<S extends z.ZodType>(path: string, schema: S, data: Uint8Array | AsyncIterable<string | Uint8Array>, signal?: AbortSignal) {
+  async putFile<S extends z.ZodType>(path: string, schema: S, data: Uint8Array | AsyncIterable<Uint8Array>, signal?: AbortSignal) {
     return this.parse(await this.send(path, {
       method: "PUT", signal, headers: { "Content-Type": "application/octet-stream" },
       body: data as BodyInit, duplex: "half",

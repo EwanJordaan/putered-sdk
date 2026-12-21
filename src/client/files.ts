@@ -25,21 +25,33 @@ type Filter = Options & { exclude?: string | string[]; depth?: number };
 type Page = Filter & { path?: string; limit?: number; offset?: number };
 type Watch = Filter & { intervalMs?: number; onError?: (error: unknown) => void };
 
+const MAX_BATCH_FILES = 256;
+
 function checkSize(size: number, path: string, operation: string) {
   if (size > MAX_BYTES) throw new PuteredError("File or batch exceeds 4 MiB.", "FILE_TOO_LARGE", { path, operation });
 }
 function checkPath(path: string) {
-  if (typeof path !== "string" || !path || path.length > 4096 || Buffer.from(path).toString() !== path)
+  if (typeof path !== "string" || !path || path.length > 4096 || path.includes("\0") || Buffer.from(path).toString() !== path)
     throw new PuteredError("Expected a non-empty workspace path.", "INVALID_INPUT");
 }
+function normalizeTreePath(value: string): string {
+  const stripped = value.replace(/^\/workspace(?=\/|$)/, "").replace(/^\.\//, "");
+  return stripped.split("/").filter(part => part && part !== ".").join("/") || ".";
+}
 function render(root: string, files: FileEntry[]) {
-  const children = new Map<string, FileEntry[]>();
+  const rootPath = normalizeTreePath(root);
+  const children = new Map<string, Array<FileEntry & { normalizedPath: string }>>();
   for (const file of files) {
-    const slash = file.path.lastIndexOf("/");
-    const parent = slash === -1 ? "." : file.path.slice(0, slash);
+    const normalizedPath = normalizeTreePath(file.path);
+    if (normalizedPath === rootPath) continue;
+    const slash = normalizedPath.lastIndexOf("/");
+    const parent = slash === -1 ? "." : normalizedPath.slice(0, slash);
     const group = children.get(parent) ?? [];
-    group.push(file);
+    group.push({ ...file, normalizedPath });
     children.set(parent, group);
+  }
+  for (const group of children.values()) {
+    group.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }
   const lines = [root];
   function visit(path: string, prefix: string) {
@@ -47,10 +59,10 @@ function render(root: string, files: FileEntry[]) {
     group.forEach((file, i) => {
       const last = i === group.length - 1;
       lines.push(prefix + (last ? "└── " : "├── ") + file.name);
-      if (file.type === "directory") visit(file.path, prefix + (last ? "    " : "│   "));
+      if (file.type === "directory") visit(file.normalizedPath, prefix + (last ? "    " : "│   "));
     });
   }
-  visit(root.replace(/^\/workspace(\/|$)/, "").split("/").filter(p => p && p !== ".").join("/") || ".", "");
+  visit(rootPath, "");
   return lines.join("\n");
 }
 
@@ -92,19 +104,55 @@ export class EnvironmentFiles {
   }
   private async send(op: "write" | "append", path: string, content: FileContent, options: Options) {
     checkPath(path);
-    const data = typeof content === "string" ? Buffer.from(content) : content;
-    if (data instanceof Uint8Array) checkSize(data.length, path, op);
-    else if (!data || typeof data[Symbol.asyncIterator] !== "function")
+    let streamError: PuteredError | undefined;
+    let body: Uint8Array | AsyncIterable<Uint8Array>;
+    if (typeof content === "string") {
+      const bytes = Buffer.from(content, "utf8");
+      checkSize(bytes.byteLength, path, op);
+      body = bytes;
+    } else if (content instanceof Uint8Array) {
+      checkSize(content.byteLength, path, op);
+      body = content;
+    } else if (content && typeof content[Symbol.asyncIterator] === "function") {
+      async function* encodeAndBound(source: AsyncIterable<string | Uint8Array>) {
+        let size = 0;
+        for await (const chunk of source) {
+          options.signal?.throwIfAborted();
+          let bytes: Uint8Array;
+          if (typeof chunk === "string") bytes = Buffer.from(chunk, "utf8");
+          else if (chunk instanceof Uint8Array) bytes = chunk;
+          else {
+            streamError = new PuteredError("Expected text or bytes in file stream.", "INVALID_INPUT", { path, operation: op });
+            throw streamError;
+          }
+          try { checkSize(size += bytes.byteLength, path, op); }
+          catch (error) {
+            if (error instanceof PuteredError) streamError = error;
+            throw error;
+          }
+          yield bytes;
+        }
+      }
+      body = encodeAndBound(content);
+    } else {
       throw new PuteredError("Expected text, bytes or a readable stream.", "INVALID_INPUT");
-    await this.transport.putFile(this.base + op + "?path=" + encodeURIComponent(path), ok, data, options.signal);
+    }
+    try {
+      await this.transport.putFile(this.base + op + "?path=" + encodeURIComponent(path), ok, body, options.signal);
+    } catch (error) {
+      if (streamError) throw streamError;
+      throw error;
+    }
   }
   write(path: string, content: FileContent, options: Options = {}) { return this.send("write", path, content, options); }
   append(path: string, content: FileContent, options: Options = {}) { return this.send("append", path, content, options); }
   async upload(local: string, path: string, options: Options = {}) {
+    checkPath(path);
     const stream = createReadStream(local, { signal: options.signal });
     try { await this.write(path, stream, options); } finally { stream.destroy(); }
   }
   async download(path: string, local: string, options: Options = {}) {
+    checkPath(path);
     const tmp = local + "." + randomUUID() + ".part";
     try {
       const stream = await this.read(path, { format: "stream", signal: options.signal });
@@ -112,24 +160,50 @@ export class EnvironmentFiles {
       await rename(tmp, local);
     } finally { await rm(tmp, { force: true }); }
   }
-  async exists(path: string, options?: Options) { return (await this.call("exists", z.object({ exists: z.boolean() }), { path }, options)).exists; }
-  stat(path: string, options?: Options) { return this.call("stat", entry, { path }, options); }
-  async mkdir(path: string, options?: Options) { await this.call("mkdir", ok, { path }, options); }
+  async exists(path: string, options?: Options) {
+    checkPath(path);
+    return (await this.call("exists", z.object({ exists: z.boolean() }), { path }, options)).exists;
+  }
+  async stat(path: string, options?: Options) {
+    checkPath(path);
+    return this.call("stat", entry, { path }, options);
+  }
+  async mkdir(path: string, options?: Options) {
+    checkPath(path);
+    await this.call("mkdir", ok, { path }, options);
+  }
   async remove(path: string, options: Options & { recursive?: boolean } = {}) {
+    checkPath(path);
     await this.call("remove", ok, { path, recursive: options.recursive ?? false }, options);
   }
-  async copy(path: string, to: string, options?: Options) { await this.call("copy", ok, { path, to }, options); }
-  async move(path: string, to: string, options?: Options) { await this.call("move", ok, { path, to }, options); }
-  async list(path = ".", options?: Options) { return (await this.call("list", entries, { path }, options)).results; }
+  async copy(path: string, to: string, options?: Options) {
+    checkPath(path);
+    checkPath(to);
+    await this.call("copy", ok, { path, to }, options);
+  }
+  async move(path: string, to: string, options?: Options) {
+    checkPath(path);
+    checkPath(to);
+    await this.call("move", ok, { path, to }, options);
+  }
+  async list(path = ".", options?: Options) {
+    checkPath(path);
+    return (await this.call("list", entries, { path }, options)).results;
+  }
   tree(path?: string, options?: Filter & { format?: "entries" }): Promise<FileEntry[]>;
   tree(path: string, options: Filter & { format: "text" }): Promise<string>;
   async tree(path = ".", { format, signal, ...filters }: Filter & { format?: "text" | "entries" } = {}) {
+    checkPath(path);
     const { results } = await this.call("tree", entries, { path, ...filters }, { signal });
     return format === "text" ? render(path, results) : results;
   }
   async writeMany(values: Readonly<Record<string, string | Uint8Array>>, options?: Options) {
+    const items = Object.entries(values);
+    if (items.length > MAX_BATCH_FILES)
+      throw new PuteredError(`Batch exceeds ${MAX_BATCH_FILES} files.`, "INVALID_INPUT", { operation: "writeMany" });
     let size = 0;
-    const files = Object.entries(values).map(([path, value]) => {
+    const files = items.map(([path, value]) => {
+      checkPath(path);
       if (typeof value !== "string" && !(value instanceof Uint8Array)) throw new PuteredError("Expected text or bytes.", "INVALID_INPUT");
       const bytes = Buffer.from(value);
       checkSize(size += bytes.length, path, "writeMany");
@@ -141,6 +215,15 @@ export class EnvironmentFiles {
   readMany(paths: readonly string[], options: Options & { format: "bytes" }): Promise<Record<string,Uint8Array>>;
   async readMany(paths: readonly string[], options: Options & { format?: "text" | "bytes" } = {}): Promise<Record<string, string | Uint8Array>> {
     const keys = [...paths];
+    if (keys.length > MAX_BATCH_FILES)
+      throw new PuteredError(`Batch exceeds ${MAX_BATCH_FILES} files.`, "INVALID_INPUT", { operation: "readMany" });
+    const seen = new Set<string>();
+    for (const path of keys) {
+      checkPath(path);
+      if (seen.has(path))
+        throw new PuteredError(`Duplicate path in readMany: ${path}.`, "INVALID_INPUT", { path, operation: "readMany" });
+      seen.add(path);
+    }
     const schema = z.object({ files: z.array(z.object({ path: z.string(), data: z.base64() })).length(keys.length) });
     const { files } = await this.call("readMany", schema, { paths: keys }, options);
     return Object.fromEntries(files.map(({ path, data }, i) => {
@@ -149,37 +232,41 @@ export class EnvironmentFiles {
       return [path, options.format === "bytes" ? bytes : bytes.toString()];
     }));
   }
-  edit(path: string, edits: FileEdit | readonly FileEdit[], { signal, ...options }: Options & { version?: string } = {}) {
+  async edit(path: string, edits: FileEdit | readonly FileEdit[], { signal, ...options }: Options & { version?: string } = {}) {
+    checkPath(path);
     return this.call("edit", edited, { path, edits: Array.isArray(edits) ? edits : [edits], ...options }, { signal });
   }
   async glob(pattern: string, { signal, path = ".", ...options }: Page = {}) {
+    checkPath(path);
     return (await this.call("glob", z.object({ results: z.array(z.string()) }), { path, pattern, ...options }, { signal })).results;
   }
   async search(query: string, { signal, path = ".", ...options }: Page & { include?: string; regex?: boolean; caseSensitive?: boolean } = {}) {
+    checkPath(path);
     return (await this.call("search", z.object({ results: z.array(match) }), { path, query, ...options }, { signal })).results;
   }
   /** Poll coherent directory snapshots. Intermediate changes between samples can coalesce. */
   async watch(path: string, callback: (event: FileChange) => void | Promise<void>, options: Watch = {}) {
+    checkPath(path);
     const { signal, intervalMs = 1000, onError, ...filters } = options;
     if (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 3600000)
       throw new PuteredError("intervalMs must be 100–3600000.", "INVALID_INPUT");
     const controller = new AbortController();
     const stop = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const snapshot = async () => new Map((await this.tree(path, { ...filters, signal: stop }))
-      .map(item => [item.path, [item.type, item.size, item.modifiedAt].join("/")]));
+      .map(item => [item.path, [item.type, item.size, item.modifiedAt, item.version ?? ""].join("/")]));
     let previous = await snapshot();
-    const done = (async () => {
+    const loop = (async () => {
       while (!stop.aborted) {
         try {
           await delay(intervalMs, undefined, { signal: stop });
           const next = await snapshot();
-          for (const [path, stamp] of next) {
+          for (const [entryPath, stamp] of next) {
             if (stop.aborted) return;
-            if (previous.get(path) !== stamp) await callback({ path, type: previous.has(path) ? "modify" : "create" });
+            if (previous.get(entryPath) !== stamp) await callback({ path: entryPath, type: previous.has(entryPath) ? "modify" : "create" });
           }
-          for (const path of previous.keys()) {
+          for (const entryPath of previous.keys()) {
             if (stop.aborted) return;
-            if (!next.has(path)) await callback({ path, type: "delete" });
+            if (!next.has(entryPath)) await callback({ path: entryPath, type: "delete" });
           }
           previous = next;
         } catch (error) {
@@ -189,7 +276,7 @@ export class EnvironmentFiles {
         }
       }
     })();
-    void done.catch(error => onError?.(error));
+    const done = onError ? loop.catch(error => { onError(error); }) : loop;
     return { close: () => controller.abort(), done };
   }
 }

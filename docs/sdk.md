@@ -174,7 +174,7 @@ const result = await env.exec('git clone --depth 1 https://github.com/nestjs/nes
 });
 ```
 
-Polling stops after 30 minutes or when `signal` aborts. Aborting the submission signal after acceptance attempts to kill the command. If polling fails, use `error.environmentId` and `error.commandId` to reconnect with `env.getCommand(error.commandId)`. If submission fails before a ticket arrives, a caller-provided `error.requestId` can be used for lookup on supported servers. It does not prove acceptance. The SDK never replays a command automatically.
+Polling stops after 30 minutes or when `signal` aborts, and aborting the submission signal after acceptance attempts to kill the running command. If polling fails, use `error.environmentId` and `error.commandId` to reconnect via `env.getCommand(error.commandId)`. If submission fails before a ticket is returned, you can look up a caller-supplied `error.requestId` on supported servers to inspect whether the command was accepted; the SDK never replays a command automatically.
 
 ### Streaming, detached handles, and binary logs
 
@@ -422,6 +422,9 @@ try {
 | `INVALID_INPUT`, `INVALID_OUTPUT` | Payload violates its schema or JSON contract |
 | `PAYLOAD_TOO_LARGE`, `QUOTA_EXCEEDED` | Request, result, or registry limit exceeded |
 | `NOT_FOUND`, `UNAUTHORIZED`, `POLICY_DENIED`, `CONFLICT` | Missing resource, auth/policy denial, or busy workspace |
+| `FILE_NOT_FOUND`, `FILE_ALREADY_EXISTS`, `NOT_A_DIRECTORY`, `IS_A_DIRECTORY`, `DIRECTORY_NOT_EMPTY` | Missing workspace path, destination collision, or mismatched file/directory type |
+| `PERMISSION_DENIED`, `FILE_TOO_LARGE` | Workspace path denied by policy or file/batch exceeds the 4 MiB limit |
+| `EDIT_CONFLICT`, `VERSION_CONFLICT` | Atomic edit match was missing/ambiguous or file version changed before applying edits |
 | `TIMEOUT`, `CANCELLED`, `EXECUTION_FAILED` | Exceeded time budget, aborted, or failed during execution |
 | `PACKAGE_INVALID`, `STORAGE_ERROR` | Invalid plugin artifact or storage failure |
 | `PROTOCOL_ERROR`, `NETWORK_ERROR`, `INTERNAL_ERROR` | Malformed response, transport failure, or unexpected server error |
@@ -436,8 +439,7 @@ SDK requests send `X-Putered-SDK-Version`. Hosted compute rejects reported SDK v
 
 ## Workspace files (0.5)
 
-Use a matching server revision. All paths are relative to `/workspace` or absolute beneath it.
-Parent traversal, symlinks and special files are blocked. Writes create parent directories.
+`env.files` (and `cell.files` on `@putered/sdk/celld`) operates directly on the environment's `/workspace` directory and requires a matching server revision. Paths may be relative to `/workspace` or absolute beneath it; parent traversal (`..`), symlinks, and special files are blocked, and write operations create missing parent directories automatically.
 
 ```ts
 await env.files.writeMany({ 'src/a.ts': 'export const a = 1', 'README.md': 'Demo' });
@@ -447,18 +449,23 @@ console.log(await env.files.tree('.', { format: 'text', exclude: ['node_modules'
 const hits = await env.files.search('export', { include: '**/*.ts', limit: 50 });
 ```
 
-- `read(path)` returns UTF-8 text. Use `{ format: 'bytes' }` or `{ format: 'stream' }` for binary data or a Node Readable.
-  `write(path, data)` and `append(path, data)` accept text, bytes or async iterables. Use `upload(local, remote)` and `download(remote, local)` for individual local files.
-- `readMany(paths)` maps input names to text or bytes. `writeMany(record)` accepts text and bytes.
-  A batch has up to 256 files. Edits run in sequence, fail on missing or ambiguous matches and accept
-  `replaceAll: true`. A failed match or version check leaves the entire edit unapplied.
-- `list(path)`, `tree(path)`, `exists(path)`, `stat(path)`, `mkdir(path)`, `remove(path, { recursive: true })`,
-  `move(from, to)` and `copy(from, to)` work on the same workspace as commands. Copy and move refuse existing destinations.
-- `glob(pattern)` and `search(query)` accept `path`, `depth`, `exclude`, `limit` (default 100, maximum 1000) and `offset`.
-  Patterns support *, ** and ?. Search returns one hit per matching line, skips binary and oversized files, and accepts
-  `regex: true` for RE2 expressions and `caseSensitive: false`. Narrow searches above 32 MiB.
-- `const watcher = await env.files.watch('.', console.log, { intervalMs: 1000 })` polls directory metadata.
-  Call `watcher.close()` and await `watcher.done`. Short-lived changes or changes with identical size and timestamp can be missed.
-- All calls accept an optional AbortSignal in `signal`. File errors expose `code`, `path` and `operation`.
-  Files, aggregate batch contents and copied trees are bounded to 4 MiB per operation. Network transfers stream
-  on the client. Servers buffer bounded files for transactional storage. Directory scans are limited to 20,000 entries.
+### Method reference
+
+| Method | Behavior |
+| --- | --- |
+| `read(path, options?)` | Returns UTF-8 text by default, or `Uint8Array` / Node `Readable` with `{ format: 'bytes' \| 'stream' }` |
+| `write(path, content, options?)` / `append(...)` | Writes or appends text, `Uint8Array`, or an `AsyncIterable<string \| Uint8Array>` |
+| `upload(local, path, options?)` / `download(path, local, options?)` | Streams a single local file to or from `/workspace` (downloads write atomically via a temporary file) |
+| `readMany(paths, options?)` / `writeMany(record, options?)` | Reads or writes up to 256 files in one batch (`readMany` rejects duplicate paths and supports `{ format: 'bytes' }`) |
+| `edit(path, edits, options?)` | Applies one or more `{ oldText, newText, replaceAll? }` edits sequentially; fails atomically on missing/ambiguous matches or a mismatched `{ version }` |
+| `exists(path)` / `stat(path)` / `mkdir(path)` / `remove(path, { recursive? })` | Checks presence, reads metadata (`size`, `modifiedAt`, `version`), creates directories, or deletes entries |
+| `copy(from, to)` / `move(from, to)` | Copies or moves entries within `/workspace`; refuses to overwrite an existing destination |
+| `list(path?)` / `tree(path?, options?)` | Lists a directory or recursively traverses entries; `tree` accepts `exclude`, `depth`, and `{ format: 'text' }` |
+| `glob(pattern, options?)` / `search(query, options?)` | Matches paths (`*`, `**`, `?`) or searches file contents with `path`, `depth`, `exclude`, `limit` (default `100`, max `1000`), and `offset`; `search` returns one hit per line, skips binary/oversized files, and supports `include`, `regex` (RE2), and `caseSensitive` |
+| `watch(path, callback, options?)` | Polls directory snapshots every `intervalMs` (default `1000`, range `100`–`3600000`) and emits `{ type: 'create' \| 'modify' \| 'delete', path }`; call `watcher.close()` and await `watcher.done` |
+
+### Limits & error handling
+
+- **Size and scan bounds:** Single files, streaming uploads/downloads, aggregate batch payloads (`writeMany`), and copied trees are capped at 4 MiB per operation. Directory scans cap at 20,000 entries, and searches should be narrowed when scanning more than 32 MiB of text.
+- **Cancellation & errors:** Every method accepts `{ signal?: AbortSignal }`. File failures throw `PuteredError` with a file-specific `code` plus `path` and `operation` metadata.
+- **Watching:** Polling uses file type, size, modification time, and `version` when available, so same-size edits with updated versions are detected while intermediate edits between polls may coalesce. Pass `onError` to handle polling failures via callback; without `onError`, failures reject `watcher.done`.

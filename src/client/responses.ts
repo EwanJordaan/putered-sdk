@@ -39,10 +39,26 @@ export const presetResponseSchema = presetSchema.extend({
 
 const count = z.number().int().nonnegative();
 const duration = z.number().nonnegative();
+export const executionMetricsSchema = z.object({
+  tier: z.string(),
+  computeMode: z.string(),
+  preset: z.string().optional(),
+  reservedVcpu: z.number().nonnegative(),
+  reservedMemoryMiB: z.number().nonnegative(),
+  strictReserve: z.boolean(),
+  host: z.string(),
+  workerId: z.string(),
+  queueWaitMs: duration,
+  planReason: z.string().optional(),
+});
 export const execResultSchema = z.object({
   stdout: z.string().max(MAX_BYTES), stdoutBase64: z.string().max(Math.ceil(MAX_BYTES / 3) * 4), stderr: z.string().max(MAX_BYTES),
   exitCode: z.number().int(), durationMs: duration, hostDurationMs: duration,
   memoryLimitExceeded: z.boolean().optional(),
+  epoch: count.optional(),
+  durableSeq: count.optional(),
+  isolateId: z.string().optional(),
+  execution: executionMetricsSchema.optional(),
   allocationUsage: z.object({ enforced: z.literal(true), durationMs: count,
     cpuQuotaMicros: z.number().int().positive(), memoryBytes: z.number().int().positive(),
     cpuMicros: count.optional() }).optional(),

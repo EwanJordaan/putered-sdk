@@ -11,8 +11,7 @@ import { assertEnvAndOutboundPolicy, callOptions, inputContract, mergeResources,
 import { asyncExecution } from "./execution.js";
 import { commandResult, type CommandResult } from "./command-output.js";
 import {
-  CommandHandle, commandTicketSchema, loadCommandHandle, pipeCommand,
-  pumpCommandInput, pumpCommandOutput, registerCommandTicket, type GetCommandOptions,
+  CommandHandle, loadCommandHandle, pipeCommand, startDetachedCommand, type GetCommandOptions,
 } from "./commands.js";
 import { capturePreset, type CapturePresetOptions } from "./presets.js";
 import { EnvironmentTerminals } from "./terminals.js";
@@ -188,31 +187,7 @@ export class Environment {
       : await this.transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
     return commandResult(result, options.check ?? true);
   }
-  private async startRun(input: Record<string, unknown> & { requestId?: string }, options: RunOptions): Promise<CommandHandle> {
-    const ticket = await this.transport.submitCommand(this.id, "run", commandTicketSchema, input, options.signal);
-    const path = registerCommandTicket(this.transport, this.id, ticket, input.requestId);
-    const handle = new CommandHandle(this.transport, this.id, ticket.jobId, path, input.program as string,
-      false, 0, input.stdinOpen === true);
-    if (options.signal) {
-      if (options.signal.aborted) {
-        await handle.kill("SIGKILL").catch(() => undefined);
-        throw new PuteredError("Command cancelled after submission.", "CANCELLED", { environmentId: this.id, commandId: ticket.jobId, requestId: options.requestId });
-      }
-      const abort = () => { void handle.kill("SIGKILL").catch(() => undefined); };
-      options.signal.addEventListener("abort", abort, { once: true });
-      handle.setAbortCleanup(() => options.signal?.removeEventListener("abort", abort));
-    }
-    if (options.detached && options.stdin instanceof Readable) {
-      void pumpCommandInput(handle, options.stdin).catch(error => handle.recordInputFailure(error));
-    }
-    if (options.detached && (options.stdout || options.stderr)) {
-      const outputPump = pumpCommandOutput(handle, options.stdout, options.stderr)
-        .catch(error => {
-          handle.recordOutputFailure(error);
-          return handle.kill("SIGKILL").catch(() => undefined);
-        });
-      handle.trackOutputPump(outputPump);
-    }
-    return handle;
+  private startRun(input: Record<string, unknown> & { requestId?: string }, options: RunOptions): Promise<CommandHandle> {
+    return startDetachedCommand(this.transport, this.id, input, options);
   }
 }
