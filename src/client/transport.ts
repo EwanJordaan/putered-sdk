@@ -49,6 +49,12 @@ export class Transport {
       body: body as unknown as BodyInit, duplex: "half",
     } as RequestInit), schema, signal);
   }
+  async putFile<S extends z.ZodType>(path: string, schema: S, data: Uint8Array | AsyncIterable<string | Uint8Array>, signal?: AbortSignal) {
+    return this.parse(await this.send(path, {
+      method: "PUT", signal, headers: { "Content-Type": "application/octet-stream" },
+      body: data as BodyInit, duplex: "half",
+    } as RequestInit), schema, signal);
+  }
   async download(path: string, signal?: AbortSignal): Promise<Response> {
     const response = await this.send(path, { method: "GET", signal });
     if (!response.ok) await this.parse(response, z.unknown(), signal);
@@ -99,7 +105,7 @@ export class Transport {
   }
 }
 
-const wireErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
+const wireErrorSchema = z.object({ path: z.string().optional(), operation: z.string().optional(), error: z.string(), code: z.string().optional() });
 const errorCodeSchema = z.enum(ERROR_CODES);
 
 export function parseWireError(value: unknown, fallbackMessage: string, status?: number, fallbackCode?: ErrorCode): PuteredError {
@@ -108,6 +114,6 @@ export function parseWireError(value: unknown, fallbackMessage: string, status?:
   const code = parsedCode?.success ? parsedCode.data
     : status === undefined ? (fallbackCode ?? "EXECUTION_FAILED") : codeForStatus(status);
   return new PuteredError(parsed.success ? parsed.data.error : fallbackMessage, code,
-    status === undefined ? {} : { status });
+    { status, path: parsed.data?.path, operation: parsed.data?.operation });
 }
 

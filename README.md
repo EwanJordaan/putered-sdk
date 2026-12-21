@@ -25,6 +25,8 @@ Install the tarball with `npm install /path/to/putered-sdk-<version>.tgz`.
 
 </details>
 
+See [Workspace files](docs/sdk.md#workspace-files-05) for transfers, batch edits, search and watching.
+
 ## Basic usage
 
 Set `PUTERED_API_KEY` in your server environment (never in browser code):
@@ -38,8 +40,8 @@ const putered = new Putered({
 
 const env = await putered.environments.create({ name: 'my-agent' });
 
-await env.exec("printf 'hello\\n' > hello.txt");
-console.log((await env.exec('cat hello.txt')).output); // => hello
+await env.files.write('hello.txt', 'hello');
+console.log(await env.files.read('hello.txt')); // => hello
 console.log((await env.run('git', ['status', '--short'])).output);
 
 // Save this ID to reconnect later:

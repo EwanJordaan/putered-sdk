@@ -1,3 +1,4 @@
+import { EnvironmentFiles } from "./files.js";
 import { z } from "zod";
 import { Readable, Writable } from "node:stream";
 import { runCommandSchema, resourcesSchema, type EnvironmentRecord } from "../tool-contract.js";
@@ -57,6 +58,7 @@ function recoveryOptions(options: { requestId?: string; async?: boolean }): { re
 }
 
 export class Environment {
+  readonly files: EnvironmentFiles;
   readonly terminals: EnvironmentTerminals;
   readonly tools: EnvironmentTools;
   readonly id: string;
@@ -65,6 +67,7 @@ export class Environment {
     private readonly configResources?: z.infer<typeof resourcesSchema>) {
     this.#record = record;
     this.id = record.id;
+    this.files = new EnvironmentFiles(transport, record.id);
     this.terminals = new EnvironmentTerminals(transport, record.id);
     this.tools = new EnvironmentTools(transport, record, configResources);
   }

@@ -1,3 +1,4 @@
+export * from "./files.js";
 import { z } from "zod";
 import { createEnvironmentSchema, environmentSchema, type EnvironmentRecord } from "../tool-contract.js";
 import { canonical, type ToolMap } from "../tool-definition.js";

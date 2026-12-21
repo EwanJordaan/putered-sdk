@@ -433,3 +433,32 @@ try {
 The package ships a `putered` CLI binary (`putered environments exec <id> -- 'command'`, `putered presets ...`, `putered assets ...`). Pass `--json` to inspect structured results and network metrics.
 
 SDK requests send `X-Putered-SDK-Version`. Hosted compute rejects reported SDK versions older than `0.2.0` with HTTP `426`.
+
+## Workspace files (0.5)
+
+Use a matching server revision. All paths are relative to `/workspace` or absolute beneath it.
+Parent traversal, symlinks and special files are blocked. Writes create parent directories.
+
+```ts
+await env.files.writeMany({ 'src/a.ts': 'export const a = 1', 'README.md': 'Demo' });
+const { version } = await env.files.stat('src/a.ts');
+await env.files.edit('src/a.ts', { oldText: 'a = 1', newText: 'a = 2' }, { version });
+console.log(await env.files.tree('.', { format: 'text', exclude: ['node_modules', '.git'] }));
+const hits = await env.files.search('export', { include: '**/*.ts', limit: 50 });
+```
+
+- `read(path)` returns UTF-8 text. Use `{ format: 'bytes' }` or `{ format: 'stream' }` for binary data or a Node Readable.
+  `write(path, data)` and `append(path, data)` accept text, bytes or async iterables. Use `upload(local, remote)` and `download(remote, local)` for individual local files.
+- `readMany(paths)` maps input names to text or bytes. `writeMany(record)` accepts text and bytes.
+  A batch has up to 256 files. Edits run in sequence, fail on missing or ambiguous matches and accept
+  `replaceAll: true`. A failed match or version check leaves the entire edit unapplied.
+- `list(path)`, `tree(path)`, `exists(path)`, `stat(path)`, `mkdir(path)`, `remove(path, { recursive: true })`,
+  `move(from, to)` and `copy(from, to)` work on the same workspace as commands. Copy and move refuse existing destinations.
+- `glob(pattern)` and `search(query)` accept `path`, `depth`, `exclude`, `limit` (default 100, maximum 1000) and `offset`.
+  Patterns support *, ** and ?. Search returns one hit per matching line, skips binary and oversized files, and accepts
+  `regex: true` for RE2 expressions and `caseSensitive: false`. Narrow searches above 32 MiB.
+- `const watcher = await env.files.watch('.', console.log, { intervalMs: 1000 })` polls directory metadata.
+  Call `watcher.close()` and await `watcher.done`. Short-lived changes or changes with identical size and timestamp can be missed.
+- All calls accept an optional AbortSignal in `signal`. File errors expose `code`, `path` and `operation`.
+  Files, aggregate batch contents and copied trees are bounded to 4 MiB per operation. Network transfers stream
+  on the client. Servers buffer bounded files for transactional storage. Directory scans are limited to 20,000 entries.
