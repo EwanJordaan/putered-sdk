@@ -32,7 +32,7 @@ const cells = await client.list();
 
 - **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `isolation`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `cell.settings`.
 - **Commands, files, and lifecycle:** `cell.exec()` and `cell.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, and static `stdin` (string or `Uint8Array`), alongside `cell.files.*`, `cell.getCommand()`, `cell.stop()`, `cell.resume()`, `cell.delete()`, and `client.list()`.
-- **Hosted cells** are unmetered and restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'celld'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
+- **Hosted cells** require a compatible account and gateway. Hosted execution is restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'celld'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
 
 For the standard server API, use the default `@putered/sdk` entry point below.
 
