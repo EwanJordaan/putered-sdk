@@ -13,9 +13,14 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
-export function inputContract<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
-  try { return schema.parse(value); }
-  catch (error) { throw new PuteredError("Input does not match the SDK contract.", "INVALID_INPUT", { cause: error }); }
+export function inputContract<S extends z.ZodType>(schema: S, value: unknown, prefix = ""): z.output<S> {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const details = result.error.issues.slice(0, 3).map(issue => {
+    const field = [prefix, ...issue.path].filter(part => part !== "").join(".");
+    return field ? `${field}: ${issue.message}` : issue.message;
+  });
+  throw new PuteredError(`Invalid SDK input. ${details.join(". ")}`, "INVALID_INPUT");
 }
 
 /** Validate each override before merging, and treat explicit undefined as omission. */
@@ -23,7 +28,7 @@ export function mergeResources(...values: unknown[]): z.output<typeof resourceOv
   const merged: z.output<typeof resourceOverridesSchema> = {};
   for (const value of values) {
     if (value === undefined) continue;
-    const parsed = inputContract(resourceOverridesSchema, value);
+    const parsed = inputContract(resourceOverridesSchema, value, "resources");
     for (const [key, field] of Object.entries(parsed))
       if (field !== undefined) Object.assign(merged, { [key]: field });
   }

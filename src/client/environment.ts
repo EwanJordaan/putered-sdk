@@ -29,7 +29,19 @@ export type RunOptions = RunOptionsBase & (
 );
 export type ExecResult = CommandResult;
 
-function assertBooleanFlags(options: Record<string, unknown>, names: readonly string[]): void {
+const execKeys = ["async", "check", "requestId", "wait", "timeoutMs", "queueTimeoutMs", "resources", "signal"];
+const runKeys = [...execKeys, "cwd", "env", "stdin", "stdout", "stderr", "sudo", "detached"];
+
+function validateOptions(method: "run" | "exec", options: Record<string, unknown>): void {
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
+  const keys = method === "run" ? runKeys : execKeys;
+  const unknown = Object.keys(options).filter(key => !keys.includes(key));
+  if (unknown.length)
+    throw new PuteredError(`Unsupported ${method} options: ${unknown.join(", ")}.`, "INVALID_INPUT");
+  if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
+    throw new PuteredError("signal must be an AbortSignal.", "INVALID_INPUT");
+  const names = method === "run" ? ["async", "check", "detached", "sudo"] : ["async", "check"];
   for (const name of names)
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new PuteredError(`${name} must be a boolean.`, "INVALID_INPUT");
@@ -48,28 +60,30 @@ export class Environment {
   readonly terminals: EnvironmentTerminals;
   readonly tools: EnvironmentTools;
   readonly id: string;
-  constructor(private readonly transport: Transport, private readonly record: EnvironmentRecord,
+  readonly #record: EnvironmentRecord;
+  constructor(private readonly transport: Transport, record: EnvironmentRecord,
     private readonly configResources?: z.infer<typeof resourcesSchema>) {
+    this.#record = record;
     this.id = record.id;
     this.terminals = new EnvironmentTerminals(transport, record.id);
     this.tools = new EnvironmentTools(transport, record, configResources);
   }
   /** Display name returned by Putered; older records may omit it. */
-  get name(): string | undefined { return this.record.name; }
+  get name(): string | undefined { return this.#record.name; }
   /** Stored creation-time policy. Reconnect keeps this choice. */
   get persistence(): Persistence {
-    return structuredClone(this.record.persistence ?? "full");
+    return structuredClone(this.#record.persistence ?? "full");
   }
   /** Environment variables stored with this environment. */
   get env(): DeepReadonly<Record<string, string>> | undefined {
-    return this.record.env === undefined ? undefined : freezeRecord(structuredClone(this.record.env));
+    return this.#record.env === undefined ? undefined : freezeRecord(structuredClone(this.#record.env));
   }
   /** Outbound request policy stored with this environment; transformed header values may be redacted. */
   get networkPolicy(): DeepReadonly<OutboundPolicy> | undefined {
-    return this.record.networkPolicy === undefined ? undefined : freezeRecord(structuredClone(this.record.networkPolicy));
+    return this.#record.networkPolicy === undefined ? undefined : freezeRecord(structuredClone(this.#record.networkPolicy));
   }
   private executionOptions(options: CallOptions) {
-    const resources = mergeResources(this.configResources, this.record.settings.resources, options.resources);
+    const resources = mergeResources(this.configResources, this.#record.settings.resources, options.resources);
     return callOptions({ ...options, ...(Object.keys(resources).length ? { resources } : {}) });
   }
   capturePreset(options: CapturePresetOptions) {
@@ -99,7 +113,7 @@ export class Environment {
     const record = await this.transport.request(`/environments/${this.id}`, "PATCH", environmentResponseSchema, request, options.signal);
     if (record.id !== this.id) throw new PuteredError("Environment response identity mismatch.", "PROTOCOL_ERROR");
     assertEnvAndOutboundPolicy(request, record);
-    Object.assign(this.record, record);
+    Object.assign(this.#record, record);
     return this;
   }
   /** Permanently delete this environment and its stored workspace data. */
@@ -108,11 +122,11 @@ export class Environment {
       z.object({ id: z.literal(this.id), deleted: z.literal(true) }), undefined, options.signal);
   }
   /** Stored settings from create/connect; no request or live health check. */
-  describe(): DeepReadonly<EnvironmentRecord> { return freezeRecord(structuredClone(this.record)); }
+  describe(): DeepReadonly<EnvironmentRecord> { return freezeRecord(structuredClone(this.#record)); }
   async exec(command: string, options: ExecOptions = {}): Promise<ExecResult> {
     if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 64 * 1024)
       throw new PuteredError("Command must be nonempty and no larger than 64 KiB.", "INVALID_INPUT");
-    assertBooleanFlags(options as Record<string, unknown>, ["async", "check"]);
+    validateOptions("exec", options as Record<string, unknown>);
     const input = {
       command,
       ...recoveryOptions(options),
@@ -127,8 +141,8 @@ export class Environment {
   run(program: string, args?: readonly string[], options?: RunOptions & { detached?: false | undefined }): Promise<ExecResult>;
   run(program: string, args?: readonly string[], options?: RunOptions): Promise<ExecResult | CommandHandle>;
   async run(program: string, args: readonly string[] = [], options: RunOptions = {}): Promise<ExecResult | CommandHandle> {
+    validateOptions("run", options as Record<string, unknown>);
     const openStdin = options.stdin === true || options.stdin instanceof Readable;
-    assertBooleanFlags(options as Record<string, unknown>, ["async", "check", "detached"]);
     if (options.stdin === true && options.detached !== true)
       throw new PuteredError("stdin: true requires detached: true so the command can be written interactively.", "INVALID_INPUT");
     if (options.stdin !== undefined && options.stdin !== true && typeof options.stdin !== "string" &&
@@ -137,7 +151,7 @@ export class Environment {
     for (const sink of [options.stdout, options.stderr])
       if (sink !== undefined && !(sink instanceof Writable))
         throw new PuteredError("stdout and stderr must be writable streams.", "INVALID_INPUT");
-    if (options.sudo && !this.record.settings.execution?.allowSudo)
+    if (options.sudo && !this.#record.settings.execution?.allowSudo)
       throw new PuteredError("Sudo was not enabled for this environment.", "POLICY_DENIED");
     if (options.sudo && program === "git")
       throw new PuteredError("Sudo is unsupported for direct Wasm Git.", "INVALID_INPUT");
@@ -171,17 +185,15 @@ export class Environment {
       : await this.transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
     return commandResult(result, options.check ?? true);
   }
-  private async startRun(input: Record<string, unknown>, options: RunOptions): Promise<CommandHandle> {
-    const ticket = await this.transport.request(
-      `/environments/${this.id}/run?async=1`, "POST", commandTicketSchema, input, options.signal,
-    );
-    const path = registerCommandTicket(this.transport, this.id, ticket, input.requestId as string | undefined);
+  private async startRun(input: Record<string, unknown> & { requestId?: string }, options: RunOptions): Promise<CommandHandle> {
+    const ticket = await this.transport.submitCommand(this.id, "run", commandTicketSchema, input, options.signal);
+    const path = registerCommandTicket(this.transport, this.id, ticket, input.requestId);
     const handle = new CommandHandle(this.transport, this.id, ticket.jobId, path, input.program as string,
       false, 0, input.stdinOpen === true);
     if (options.signal) {
       if (options.signal.aborted) {
         await handle.kill("SIGKILL").catch(() => undefined);
-        throw new PuteredError("Command cancelled after submission.", "CANCELLED");
+        throw new PuteredError("Command cancelled after submission.", "CANCELLED", { environmentId: this.id, commandId: ticket.jobId, requestId: options.requestId });
       }
       const abort = () => { void handle.kill("SIGKILL").catch(() => undefined); };
       options.signal.addEventListener("abort", abort, { once: true });
@@ -198,7 +210,6 @@ export class Environment {
         });
       handle.trackOutputPump(outputPump);
     }
-    if (options.detached) void handle.wait({ check: false }).catch(() => undefined);
     return handle;
   }
 }

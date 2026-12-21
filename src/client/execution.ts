@@ -11,7 +11,7 @@ export async function asyncExecution(transport: Transport, environmentId: string
   input: ({ command: string; requestId?: string } | { program: string; args: string[]; requestId?: string }) &
     Pick<CallOptions, "timeoutMs" | "wait" | "resources" | "queueTimeoutMs">,
   signal?: AbortSignal, endpoint: "exec" | "run" = "exec", cancelOnAbort = true): Promise<z.infer<typeof execResultSchema>> {
-  const accepted = await transport.request(`/environments/${environmentId}/${endpoint}?async=1`, "POST",
+  const accepted = await transport.submitCommand(environmentId, endpoint,
     z.union([commandTicketSchema, execResultSchema]), input, signal);
   // Direct core servers may return their ordinary result instead of a job ticket.
   if ("stdout" in accepted) return accepted;
@@ -54,7 +54,7 @@ export async function asyncExecution(transport: Transport, environmentId: string
   } catch (error) {
     const code = signal?.aborted ? "CANCELLED" : deadline.aborted ? "TIMEOUT" : error instanceof PuteredError ? error.code : "NETWORK_ERROR";
     throw new PuteredError(`${error instanceof Error ? error.message : "Could not collect execution result."} Execution ID: ${accepted.jobId}. Inspect this execution before retrying; the command was not replayed.`,
-      code, { ...(error instanceof PuteredError && error.code === code ? { status: error.status } : {}), cause: error });
+      code, { environmentId, commandId: accepted.jobId, requestId: input.requestId, ...(error instanceof PuteredError && error.code === code ? { status: error.status } : {}), cause: error });
   } finally {
     if (cancelCommand) signal?.removeEventListener("abort", cancelCommand);
   }

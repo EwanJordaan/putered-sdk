@@ -89,7 +89,7 @@ test('caller IDs survive a lost submission response for exec, async run and deta
     const env = await sdk.environments.connect(id);
     await assert.rejects(kind === 'exec' ? env.exec('side-effect', { requestId: jobId })
       : env.run('python', [], { requestId: jobId, ...(kind === 'detached' ? { detached: true } : {}) }),
-    { code: 'NETWORK_ERROR' });
+    { code: 'NETWORK_ERROR', requestId: jobId, environmentId: id, commandId: undefined });
     const recovered = await env.getCommand(jobId);
     assert.equal((await recovered.wait()).stdout, 'ok');
     assert.equal(submissions.length, 1);
@@ -161,4 +161,80 @@ test('stopping a byte iterator preserves the cursor before unconsumed frames', a
   const chunks = [];
   for await (const chunk of next.logsBytes()) chunks.push(chunk.data);
   assert.equal(Buffer.concat(chunks).toString(), 'b');
+});
+
+test('detached handles keep credentials private and share a cancellable wait', async () => {
+  const { inspect } = await import('node:util');
+  let polls = 0;
+  const sdk = client(async (url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer ' + 'x'.repeat(32));
+    if (init.method === 'POST') return Response.json({ jobId, state: 'running', commandPath: path });
+    if (!url.includes('/commands/')) return Response.json({ ...record, env: { SECRET: 'private-var' } });
+    polls++;
+    return Response.json(snapshot(0, [], { result: { ...result, exitCode: 1 } }));
+  });
+  const env = await sdk.environments.connect(id);
+  const handle = await env.run('python', [], { detached: true });
+  for (const obj of [sdk, env, handle]) {
+    assert.ok(!JSON.stringify(obj).includes('private-var'));
+    assert.ok(!inspect(obj, { depth: null }).includes('private-var'));
+    assert.ok(!JSON.stringify(obj).includes('x'.repeat(32)));
+    assert.ok(!inspect(obj, { depth: null }).includes('x'.repeat(32)));
+  }
+  assert.equal(polls, 0);
+  const controller = new AbortController();
+  const cancelled = handle.wait({ signal: controller.signal });
+  const checked = handle.wait();
+  const unchecked = handle.wait({ check: false });
+  controller.abort();
+  await Promise.all([assert.rejects(cancelled, { name: 'AbortError' }),
+    assert.rejects(checked, { exitCode: 1 }), unchecked]);
+  assert.equal((await handle.wait({ check: false })).exitCode, 1);
+  assert.equal(polls, 1);
+});
+
+test('invalid options name the field before dispatch', async () => {
+  let calls = 0;
+  const sdk = client(async () => { calls++; return Response.json(record); });
+  const env = await sdk.environments.connect(id);
+  await assert.rejects(env.exec('pwd', { cwd: '/workspace', env: {} }), /cwd, env/);
+  await assert.rejects(env.run('node', [], { detatched: true }), /detatched/);
+  await assert.rejects(env.run('node', [], { resources: { memoryMiB: -1 } }), /resources.memoryMiB/);
+  await assert.rejects(env.exec('pwd', { timeoutMs: -1 }), /timeoutMs/);
+  assert.equal(calls, 1);
+});
+
+test('collection failures carry the accepted ticket and environment', async () => {
+  const sdk = client(async (url, init) => {
+    if (init.method === 'POST') return Response.json({ jobId, state: 'running', commandPath: path });
+    if (url.includes('/commands/')) throw new Error('lost connection');
+    return Response.json(record);
+  });
+  const env = await sdk.environments.connect(id);
+  const expected = { code: 'NETWORK_ERROR', environmentId: id, commandId: jobId };
+  await assert.rejects(env.exec('pwd', { requestId: jobId }), { ...expected, requestId: jobId });
+  const handle = await env.run('node', [], { detached: true });
+  await assert.rejects(handle.wait(), expected);
+});
+
+test('cancelling the last waiter stops its fetch and allows a fresh wait', async () => {
+  let active, polls = 0;
+  const sdk = client(async (url, init) => {
+    if (init.method === 'POST') return Response.json({ jobId, state: 'running', commandPath: path });
+    if (!url.includes('/commands/')) return Response.json(record);
+    if (++polls === 1) {
+      active = init.signal;
+      return new Promise((_, reject) => active.addEventListener('abort', () => reject(active.reason), { once: true }));
+    }
+    return Response.json(snapshot(0, []));
+  });
+  const env = await sdk.environments.connect(id);
+  const handle = await env.run('node', [], { detached: true });
+  const controller = new AbortController();
+  const waiting = handle.wait({ signal: controller.signal });
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  assert.ok(active.aborted);
+  assert.equal((await handle.wait()).stdout, 'ok');
+  assert.equal(polls, 2);
 });

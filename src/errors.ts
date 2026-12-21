@@ -32,10 +32,17 @@ export function codeForStatus(status: number): ErrorCode {
 export class PuteredError extends Error {
   readonly code: ErrorCode;
   readonly status: number;
+  /** Set when a command ticket was accepted. A request ID alone does not imply acceptance. */
+  readonly commandId?: string;
+  readonly environmentId?: string;
+  readonly requestId?: string;
   constructor(message: string, codeOrStatus: ErrorCode | number = "INTERNAL_ERROR",
-    options: { status?: number; cause?: unknown } = {}) {
+    options: { status?: number; cause?: unknown; commandId?: string; environmentId?: string; requestId?: string } = {}) {
     super(message, { cause: options.cause });
     this.name = "PuteredError";
+    this.commandId = options.commandId;
+    this.environmentId = options.environmentId;
+    this.requestId = options.requestId;
     this.code = typeof codeOrStatus === "number" ? codeForStatus(codeOrStatus) : codeOrStatus;
     this.status = options.status ?? (typeof codeOrStatus === "number" ? codeOrStatus : errorStatus(this.code));
   }

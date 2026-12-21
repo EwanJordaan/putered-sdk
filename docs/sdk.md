@@ -174,7 +174,7 @@ const result = await env.exec('git clone --depth 1 https://github.com/nestjs/nes
 });
 ```
 
-Polling stops after 30 minutes or when `signal` aborts. Stopping ordinary async polling does not cancel the remote command. Collection errors include the execution ID so you can inspect it — the SDK never replays a command automatically.
+Polling stops after 30 minutes or when `signal` aborts. Aborting the submission signal after acceptance attempts to kill the command. If polling fails, use `error.environmentId` and `error.commandId` to reconnect with `env.getCommand(error.commandId)`. If submission fails before a ticket arrives, a caller-provided `error.requestId` can be used for lookup on supported servers. It does not prove acceptance. The SDK never replays a command automatically.
 
 ### Streaming, detached handles, and binary logs
 
@@ -209,7 +209,8 @@ await command.wait();
 - `logsBytes(options?)` — Async iterator of raw `{ stream, data: Uint8Array }` chunks (no UTF-8 decoding).
 - `writeStdin(data)` / `closeStdin()` — Send ordered input when started with `stdin: true`.
 - `kill(signal?)` — Send a process signal (`SIGTERM`, `SIGKILL`, `SIGINT`, etc.).
-- `wait(options?)` — Wait for completion and return the `ExecResult`.
+- Detached commands do not poll until you request output or status. Use `wait()` or consume the logs to populate `result`.
+- `wait(options?)` — Concurrent waits on one handle share polling. Each waiter controls its own `signal` and `check` flag. Completed results are cached.
 
 Key streaming details:
 

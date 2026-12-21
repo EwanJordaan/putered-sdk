@@ -44,27 +44,28 @@ export class Tools {
 }
 
 export class EnvironmentTools {
-  constructor(private readonly transport: Transport, private readonly record: EnvironmentRecord,
-    private readonly configResources?: { cpu?: number; memoryMiB?: number }) {}
+  readonly #record: EnvironmentRecord;
+  constructor(private readonly transport: Transport, record: EnvironmentRecord,
+    private readonly configResources?: { cpu?: number; memoryMiB?: number }) { this.#record = record; }
   call<const T extends ToolMap, const K extends keyof NoInfer<T> & string>(reference: ToolReference<T>, name: K,
     input: z.input<NoInfer<T>[K]["input"]>, options?: CallOptions): Promise<{ output: z.output<T[K]["output"]> }>;
   call(reference: ToolReference, name: string, input: Json, options?: CallOptions): Promise<{ output: unknown }>;
   async call(reference: ToolReference<ToolMap | null>, name: string, input: unknown,
     options: CallOptions = {}): Promise<{ output: unknown }> {
     const id = reference.id;
-    if (!this.record.tools.includes(id)) throw new PuteredError("Tool is not attached to this environment.", "POLICY_DENIED");
+    if (!this.#record.tools.includes(id)) throw new PuteredError("Tool is not attached to this environment.", "POLICY_DENIED");
     if (!Object.hasOwn(reference.manifest.tools, name)) throw new PuteredError("Unknown tool.", "NOT_FOUND");
     const definition = reference.manifest.tools[name];
     // Capture caller-owned input and options before lazy-loading the validator.
     const value = jsonValue(input);
-    const resources = mergeResources(this.configResources, this.record.settings.resources, options.resources);
+    const resources = mergeResources(this.configResources, this.#record.settings.resources, options.resources);
     const wireOptions = callOptions({ ...options, ...(Object.keys(resources).length ? { resources } : {}) });
     const { signal } = options;
     const { cachedToolSchema } = await import("../tool-validation.js");
     const validateInput = cachedToolSchema(definition.inputSchema);
     const validateOutput = cachedToolSchema(definition.outputSchema);
     if (!validateInput(value)) throw new PuteredError("Tool input does not match its schema.", "INVALID_INPUT");
-    const result = await this.transport.request(`/environments/${this.record.id}/tools/call`, "POST",
+    const result = await this.transport.request(`/environments/${this.#record.id}/tools/call`, "POST",
       toolCallResponseSchema, {
         id, tool: name, input: value, ...wireOptions,
       }, signal);

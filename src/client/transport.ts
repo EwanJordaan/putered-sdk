@@ -8,9 +8,9 @@ const HOSTED_COMPUTE_BASE_URL = "https://putered.com/api/compute";
 
 export class Transport {
   private readonly commandPaths = new Map<string, string>();
-  get accountApi() { return this.apiKey.startsWith('pk_live_'); }
-  constructor(private readonly apiKey: string,
-    private readonly fetcher: typeof fetch) {}
+  get accountApi() { return this.#apiKey.startsWith('pk_live_'); }
+  readonly #apiKey: string;
+  constructor(apiKey: string, private readonly fetcher: typeof fetch) { this.#apiKey = apiKey; }
   rememberCommandPath(environmentId: string, commandId: string, path: string): void {
     const key = `${environmentId}:${commandId}`;
     this.commandPaths.delete(key);
@@ -31,6 +31,17 @@ export class Transport {
       ...(body === undefined ? {} : { body }),
     }), schema, signal);
   }
+  async submitCommand<S extends z.ZodType>(environmentId: string, endpoint: "exec" | "run", schema: S,
+    input: { requestId?: string }, signal?: AbortSignal): Promise<z.output<S>> {
+    try {
+      return await this.request(`/environments/${environmentId}/${endpoint}?async=1`, "POST", schema, input, signal);
+    } catch (error) {
+      if (error instanceof PuteredError && input.requestId)
+        throw new PuteredError(error.message, error.code, { status: error.status, cause: error,
+          requestId: input.requestId, environmentId });
+      throw error;
+    }
+  }
   async upload<S extends z.ZodType>(path: string, schema: S, body: AsyncIterable<Uint8Array>,
     contentType: string, contentLength: number, signal?: AbortSignal): Promise<z.output<S>> {
     return this.parse(await this.send(path, {
@@ -47,7 +58,7 @@ export class Transport {
     let response: Response;
     try { response = await this.fetcher(`${HOSTED_COMPUTE_BASE_URL}/v1${path}`, {
       ...init, redirect: "manual",
-      headers: { ...init.headers, "X-Putered-SDK-Version": sdkVersion, Authorization: `Bearer ${this.apiKey}` },
+      headers: { ...init.headers, "X-Putered-SDK-Version": sdkVersion, Authorization: `Bearer ${this.#apiKey}` },
     }); } catch (error) {
       throw new PuteredError(init.signal?.aborted ? "Request cancelled; execution may have partial side effects." : "Could not reach Putered; do not retry execution blindly.",
         init.signal?.aborted ? "CANCELLED" : "NETWORK_ERROR", { cause: error });

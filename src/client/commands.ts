@@ -72,6 +72,7 @@ export class CommandHandle {
   private logsActive = false;
   private abortCleanup?: () => void;
   private outputPump?: Promise<void>;
+  private polling?: { controller: AbortController; done: Promise<void>; readers: number };
   constructor(private readonly transport: Transport, readonly environmentId: string, id: string, private readonly path: string,
     private readonly program?: string, historyLost = false, nextInputSequence = 0, stdinOpen?: boolean, cursor = 0) {
     this.id = id;
@@ -144,21 +145,54 @@ export class CommandHandle {
     } finally { this.logsActive = false; }
   }
   async wait(options: { signal?: AbortSignal; check?: boolean } = {}): Promise<CommandResult> {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    if (!this._result && !this.polling) {
+      const controller = new AbortController();
+      this.polling = { controller, done: this.collect(controller.signal), readers: 0 };
+    }
+    const poll = this.polling;
+    if (poll) {
+      poll.readers++;
+      let abort: (() => void) | undefined;
+      try {
+        if (!signal) await poll.done;
+        else await Promise.race([poll.done, new Promise<never>((_, reject) => {
+          abort = () => reject(signal.reason);
+          signal.addEventListener("abort", abort, { once: true });
+          if (signal.aborted) abort();
+        })]);
+      } catch (error) {
+        if (error instanceof PuteredError)
+          throw new PuteredError(error.message, error.code, { status: error.status, cause: error,
+            environmentId: this.environmentId, commandId: this.id });
+        throw error;
+      } finally {
+        if (abort) signal!.removeEventListener("abort", abort);
+        if (--poll.readers === 0) {
+          this.polling = undefined;
+          poll.controller.abort();
+        }
+      }
+    }
     if (this.inputFailure !== undefined) throw this.inputFailure;
     if (this.outputFailure !== undefined) throw this.outputFailure;
-    for (;;) {
-      options.signal?.throwIfAborted();
-      const { snapshot: value } = await this.snapshot(options.signal, false, true);
+    const result = this._result!;
+    if ((options.check ?? true) && result.exitCode !== 0) throw new CommandError(result);
+    return result;
+  }
+  private async collect(signal: AbortSignal): Promise<void> {
+    if (this.outputPump) await this.outputPump;
+    if (this.inputFailure !== undefined) throw this.inputFailure;
+    if (this.outputFailure !== undefined) throw this.outputFailure;
+    while (!this._result) {
+      const { snapshot: value } = await this.snapshot(signal, false, true);
       if (value.state === "completed") {
-        await this.outputPump;
         this._result = savedCommandResult(value.result);
-        if (this.inputFailure !== undefined) throw this.inputFailure;
-        if (this.outputFailure !== undefined) throw this.outputFailure;
-        if ((options.check ?? true) && this._result.exitCode !== 0) throw new CommandError(this._result);
-        return this._result;
+        return;
       }
-      if (value.state === "failed" || value.state === "unknown") commandFailure(value);
-      await delay(250, undefined, { signal: options.signal });
+      if (value.state !== "running") commandFailure(value);
+      await delay(250, undefined, { signal });
     }
   }
   async writeStdin(input: string | Uint8Array): Promise<void> {
@@ -199,6 +233,7 @@ export class CommandHandle {
 
 export function validateCommandPath(path: string | undefined, environmentId: string, jobId: string): string {
   const expected = `/environments/${environmentId}/commands/${jobId}`;
+  if (path === `/v1${expected}`) return expected;
   if (path !== undefined && path !== expected) throw new PuteredError("Command ticket path is invalid.", "PROTOCOL_ERROR");
   return path ?? `/execution-jobs/${jobId}`;
 }
@@ -216,11 +251,18 @@ export async function loadCommandHandle(transport: Transport, environmentId: str
   if (!z.string().uuid().safeParse(id).success) throw new PuteredError("Command ID must be a UUID.", "INVALID_INPUT");
   const cursor = options.cursor ?? 0;
   if (!Number.isSafeInteger(cursor) || cursor < 0) throw new PuteredError("Invalid output cursor.", "INVALID_INPUT");
-  const path = transport.commandPath(environmentId, id);
-  const value = await transport.request(`${path}?cursor=${cursor}`, "GET", snapshotSchema, undefined, options.signal);
+  let path = transport.commandPath(environmentId, id);
+  const read = () => transport.request(`${path}?cursor=${cursor}`, "GET", snapshotSchema, undefined, options.signal);
+  const value = await read().catch(error => {
+    // Without a ticket, direct servers only know the environment-scoped read route.
+    if (!(error instanceof PuteredError) || ![404, 426].includes(error.status) || path !== `/execution-jobs/${id}`) throw error;
+    path = `/environments/${environmentId}/commands/${id}`;
+    return read();
+  });
   if (value.id !== id || value.environmentId !== environmentId)
     throw new PuteredError("Command result identity mismatch.", "PROTOCOL_ERROR");
   decodeSnapshotOutput(value, cursor);
+  transport.rememberCommandPath(environmentId, id, path);
   return new CommandHandle(transport, environmentId, id, path, value.program, value.reset === true,
     value.nextSequence ?? 0, value.stdinOpen, cursor);
 }
