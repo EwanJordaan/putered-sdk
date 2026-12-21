@@ -1,3 +1,36 @@
+# Experimental cell client
+
+Use this prerelease with the matching `experiment/celld-ts` server and gateway.
+Set `PUTERED_API_KEY` in the server process.
+
+```sh
+npm install github:EwanJordaan/putered-sdk#experiment/celld-ts
+```
+
+```ts
+import { Putered } from '@putered/sdk/celld';
+
+const client = new Putered({ defaults: { timeoutMs: 30_000 } });
+const cell = await client.create({ name: 'demo', compute: 'small', isolation: 'sandbox' });
+await cell.files.write('hello.txt', 'Hello from Putered');
+console.log((await cell.exec('cat hello.txt')).stdout);
+await cell.stop();
+const reopened = await client.connect(cell.id);
+await reopened.resume();
+console.log(await reopened.files.read('hello.txt'));
+```
+
+Creation accepts flat `name`, `env`, `timeoutMs`, `backend`, `isolation` and `compute`.
+Creation options override client defaults by field. The `env` object replaces the default map.
+Read the saved configuration with `cell.settings`. The client also exposes `cell.run`, `getCommand` and `delete`.
+The experimental server supports static stdin. Configure compute at creation time.
+
+The experimental server lacks billing support. Hosted cells are limited to unmetered previews.
+They require sandbox isolation and accept auto, small, medium or explicit hosted sizes
+such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct experimental servers additionally support
+trusted cells, the celld backend, and nano, large and xlarge presets. Trusted mode is for
+trusted code only. Use the standard entry point below for the original server API.
+
 # @putered/sdk
 
 TypeScript SDK for [Putered](https://putered.com). Create persistent Linux environments, run commands or typed tools, and reconnect to saved workspaces by ID.
