@@ -15,6 +15,10 @@ const ok = z.object({ ok: z.literal(true) });
 const entries = z.object({ results: z.array(entry) });
 const match = z.object({ path: z.string(), line: z.int().positive(), column: z.int().positive(), text: z.string() });
 const edited = z.object({ path: z.string(), bytes: z.int().nonnegative(), replacements: z.int().positive(), version: z.string() });
+const existsResponseSchema = z.object({ exists: z.boolean() });
+const globResponseSchema = z.object({ results: z.array(z.string()) });
+const searchResponseSchema = z.object({ results: z.array(match) });
+const readManyResponseSchema = z.object({ files: z.array(z.object({ path: z.string(), data: z.base64() })) });
 export type FileEntry = z.output<typeof entry>;
 export type FileMatch = z.output<typeof match>;
 export type FileEdit = { oldText: string; newText: string; replaceAll?: boolean };
@@ -26,6 +30,11 @@ type Page = Filter & { path?: string; limit?: number; offset?: number };
 type Watch = Filter & { intervalMs?: number; onError?: (error: unknown) => void };
 
 const MAX_BATCH_FILES = 256;
+
+function toBuffer(value: string | Uint8Array): Buffer {
+  if (typeof value === "string") return Buffer.from(value, "utf8");
+  return Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+}
 
 function checkSize(size: number, path: string, operation: string) {
   if (size > MAX_BYTES) throw new PuteredError("File or batch exceeds 4 MiB.", "FILE_TOO_LARGE", { path, operation });
@@ -97,9 +106,9 @@ export class EnvironmentFiles {
       } finally { await reader.cancel().catch(() => undefined); }
     }
     if (format === "stream") return Readable.from(chunks(), { objectMode: false, signal });
-    const parts = [];
+    const parts: Uint8Array[] = [];
     for await (const chunk of chunks()) parts.push(chunk);
-    const result = Buffer.concat(parts);
+    const result = parts.length === 1 ? toBuffer(parts[0]) : Buffer.concat(parts);
     return format === "bytes" ? result : result.toString("utf8");
   }
   private async send(op: "write" | "append", path: string, content: FileContent, options: Options) {
@@ -162,7 +171,7 @@ export class EnvironmentFiles {
   }
   async exists(path: string, options?: Options) {
     checkPath(path);
-    return (await this.call("exists", z.object({ exists: z.boolean() }), { path }, options)).exists;
+    return (await this.call("exists", existsResponseSchema, { path }, options)).exists;
   }
   async stat(path: string, options?: Options) {
     checkPath(path);
@@ -205,8 +214,8 @@ export class EnvironmentFiles {
     const files = items.map(([path, value]) => {
       checkPath(path);
       if (typeof value !== "string" && !(value instanceof Uint8Array)) throw new PuteredError("Expected text or bytes.", "INVALID_INPUT");
-      const bytes = Buffer.from(value);
-      checkSize(size += bytes.length, path, "writeMany");
+      const bytes = toBuffer(value);
+      checkSize(size += bytes.byteLength, path, "writeMany");
       return { path, data: bytes.toString("base64") };
     });
     await this.call("writeMany", ok, { files }, options);
@@ -224,8 +233,8 @@ export class EnvironmentFiles {
         throw new PuteredError(`Duplicate path in readMany: ${path}.`, "INVALID_INPUT", { path, operation: "readMany" });
       seen.add(path);
     }
-    const schema = z.object({ files: z.array(z.object({ path: z.string(), data: z.base64() })).length(keys.length) });
-    const { files } = await this.call("readMany", schema, { paths: keys }, options);
+    const { files } = await this.call("readMany", readManyResponseSchema, { paths: keys }, options);
+    if (files.length !== keys.length) throw new PuteredError("File response count mismatch.", "PROTOCOL_ERROR");
     return Object.fromEntries(files.map(({ path, data }, i) => {
       if (path !== keys[i]) throw new PuteredError("File response path mismatch.", "PROTOCOL_ERROR");
       const bytes = Buffer.from(data, "base64");
@@ -238,11 +247,11 @@ export class EnvironmentFiles {
   }
   async glob(pattern: string, { signal, path = ".", ...options }: Page = {}) {
     checkPath(path);
-    return (await this.call("glob", z.object({ results: z.array(z.string()) }), { path, pattern, ...options }, { signal })).results;
+    return (await this.call("glob", globResponseSchema, { path, pattern, ...options }, { signal })).results;
   }
   async search(query: string, { signal, path = ".", ...options }: Page & { include?: string; regex?: boolean; caseSensitive?: boolean } = {}) {
     checkPath(path);
-    return (await this.call("search", z.object({ results: z.array(match) }), { path, query, ...options }, { signal })).results;
+    return (await this.call("search", searchResponseSchema, { path, query, ...options }, { signal })).results;
   }
   /** Poll coherent directory snapshots. Intermediate changes between samples can coalesce. */
   async watch(path: string, callback: (event: FileChange) => void | Promise<void>, options: Watch = {}) {

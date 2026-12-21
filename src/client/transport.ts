@@ -5,6 +5,8 @@ import { ERROR_CODES, PuteredError, codeForStatus, type ErrorCode } from "../err
 const { version: sdkVersion } = createRequire(import.meta.url)("../../package.json") as { version: string };
 
 const HOSTED_COMPUTE_BASE_URL = "https://putered.com/api/compute";
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const unknownSchema = z.unknown();
 
 export class Transport {
   private readonly commandPaths = new Map<string, string>();
@@ -24,7 +26,10 @@ export class Transport {
   }
   async request<S extends z.ZodType>(path: string, method: string, schema: S,
     input?: unknown, signal?: AbortSignal, bytes?: Uint8Array): Promise<z.output<S>> {
-    const body = bytes ? new Uint8Array(bytes).buffer : input === undefined ? undefined : encodeJson(input);
+    const body = bytes
+      ? (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+          ? bytes.buffer : bytes.slice().buffer)
+      : input === undefined ? undefined : encodeJson(input);
     return this.parse(await this.send(path, {
       method, signal,
       headers: { "Content-Type": bytes ? "application/octet-stream" : "application/json" },
@@ -57,7 +62,7 @@ export class Transport {
   }
   async download(path: string, signal?: AbortSignal): Promise<Response> {
     const response = await this.send(path, { method: "GET", signal });
-    if (!response.ok) await this.parse(response, z.unknown(), signal);
+    if (!response.ok) await this.parse(response, unknownSchema, signal);
     return response;
   }
   private async send(path: string, init: RequestInit): Promise<Response> {
@@ -96,7 +101,8 @@ export class Transport {
         signal?.aborted ? "CANCELLED" : "NETWORK_ERROR", { cause: error });
     } finally { await reader.cancel().catch(() => undefined); }
     let value: unknown;
-    try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))); }
+    const payload = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    try { value = JSON.parse(UTF8_DECODER.decode(payload)); }
     catch (error) { throw new PuteredError(`Invalid JSON response from Putered (HTTP ${response.status}); execution was not retried.`,
       response.ok ? "PROTOCOL_ERROR" : codeForStatus(response.status), { cause: error, ...(response.ok ? {} : { status: response.status }) }); }
     if (!response.ok) throw parseWireError(value, "Putered request failed.", response.status);

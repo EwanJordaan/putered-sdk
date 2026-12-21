@@ -6,7 +6,7 @@ import { runCommandSchema } from "../tool-contract.js";
 import { canonical } from "../tool-definition.js";
 import { commandResult, type CommandResult } from "./command-output.js";
 import {
-  CommandHandle, loadCommandHandle, pipeCommand, startDetachedCommand, type GetCommandOptions,
+  CommandHandle, loadCommandHandle, pipeCommand, recoveryOptions, startDetachedCommand, type GetCommandOptions,
 } from "./commands.js";
 import { asyncExecution } from "./execution.js";
 import { EnvironmentFiles } from "./files.js";
@@ -80,6 +80,8 @@ const listResponseSchema = z.union([
   z.object({ environments: z.array(recordSchema) }).transform(value => value.environments),
 ]);
 
+const deletedResponseSchema = z.object({ id: idSchema, deleted: z.literal(true) });
+
 const commandMetaSchema = z.strictObject({
   compute: computeInputSchema.optional(),
   backend: backendSchema.optional(),
@@ -125,11 +127,13 @@ export interface CellRunOptions extends CellExecOptions {
 
 type Request = { signal?: AbortSignal };
 
-const execKeys = [
+const execKeys = new Set([
   "compute", "backend", "isolation", "cwd", "env", "stdin",
   "timeoutMs", "queueTimeoutMs", "async", "check", "requestId", "signal",
-];
-const runKeys = [...execKeys, "stdout", "stderr", "detached"];
+]);
+const runKeys = new Set([...execKeys, "stdout", "stderr", "detached"]);
+const execFlags = ["async", "check"] as const;
+const runFlags = ["async", "check", "detached"] as const;
 
 function omitUndefined<T extends Record<string, unknown>>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
@@ -148,14 +152,6 @@ function assertBackendIsolation(backend?: CellBackend, isolation?: CellIsolation
     throw new PuteredError("Sandbox isolation requires the native backend.", "INVALID_INPUT");
 }
 
-function recoveryOptions(options: { requestId?: string; async?: boolean }): { requestId?: string } {
-  if (options.requestId === undefined) return {};
-  if (!z.string().uuid().safeParse(options.requestId).success || options.requestId !== options.requestId.toLowerCase())
-    throw new PuteredError("requestId must be a lowercase UUID.", "INVALID_INPUT");
-  if (options.async === false) throw new PuteredError("requestId requires async execution.", "INVALID_INPUT");
-  return { requestId: options.requestId };
-}
-
 function validateCellCommandOptions(method: "exec" | "run", options: Record<string, unknown>): void {
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
@@ -164,13 +160,12 @@ function validateCellCommandOptions(method: "exec" | "run", options: Record<stri
   if ("sudo" in options)
     throw new PuteredError("sudo is not supported on Cell commands.", "INVALID_INPUT");
   const keys = method === "run" ? runKeys : execKeys;
-  const unknown = Object.keys(options).filter(key => !keys.includes(key));
+  const unknown = Object.keys(options).filter(key => !keys.has(key));
   if (unknown.length)
     throw new PuteredError(`Unsupported ${method} options: ${unknown.join(", ")}.`, "INVALID_INPUT");
   if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
     throw new PuteredError("signal must be an AbortSignal.", "INVALID_INPUT");
-  const booleans = method === "run" ? ["async", "check", "detached"] : ["async", "check"];
-  for (const flag of booleans)
+  for (const flag of method === "run" ? runFlags : execFlags)
     if (options[flag] !== undefined && typeof options[flag] !== "boolean")
       throw new PuteredError(`${flag} must be a boolean.`, "INVALID_INPUT");
   if (options.stdin === true || options.stdin instanceof Readable)
@@ -186,7 +181,9 @@ function validateCellCommandOptions(method: "exec" | "run", options: Record<stri
 
 function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
   if (stdin === undefined) return undefined;
-  const bytes = Buffer.from(stdin);
+  const bytes = typeof stdin === "string"
+    ? Buffer.from(stdin, "utf8")
+    : Buffer.isBuffer(stdin) ? stdin : Buffer.from(stdin.buffer, stdin.byteOffset, stdin.byteLength);
   if (bytes.byteLength > 64 * 1024)
     throw new PuteredError("Static stdin exceeds 64 KiB.", "PAYLOAD_TOO_LARGE");
   return bytes.toString("base64");
@@ -229,7 +226,8 @@ export class Putered {
   }
   async connect(environmentId: string, { signal }: Request = {}): Promise<Cell> {
     const key = inputContract(idSchema, environmentId);
-    const response = await this.#transport.request(`/environments/${key}`, "GET", recordSchema.extend({ id: z.literal(key) }), undefined, signal);
+    const response = await this.#transport.request(`/environments/${key}`, "GET", recordSchema, undefined, signal);
+    if (response.id !== key) throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
     return new Cell(this.#transport, response);
   }
   async list({ signal }: Request = {}): Promise<Cell[]> {
@@ -326,15 +324,18 @@ export class Cell {
     return commandResult(result, options.check ?? true);
   }
   private async transition(action: "stop" | "resume", { signal }: Request): Promise<this> {
-    const schema = recordSchema.extend({ id: z.literal(this.id), status: z.literal(action === "stop" ? "stopped" : "active") });
-    const response = await this.#transport.request(`/environments/${this.id}/${action}`, "POST", schema, {}, signal);
+    const expectedStatus = action === "stop" ? "stopped" : "active";
+    const response = await this.#transport.request(`/environments/${this.id}/${action}`, "POST", recordSchema, {}, signal);
+    if (response.id !== this.id || response.status !== expectedStatus)
+      throw new PuteredError("Environment transition response mismatch.", "PROTOCOL_ERROR");
     this.#record = response;
     return this;
   }
   stop(options: Request = {}): Promise<this> { return this.transition("stop", options); }
   resume(options: Request = {}): Promise<this> { return this.transition("resume", options); }
-  delete(options: Request = {}): Promise<{ id: string; deleted: true }> {
-    return this.#transport.request(`/environments/${this.id}`, "DELETE",
-      z.object({ id: z.literal(this.id), deleted: z.literal(true) }), undefined, options.signal);
+  async delete(options: Request = {}): Promise<{ id: string; deleted: true }> {
+    const response = await this.#transport.request(`/environments/${this.id}`, "DELETE", deletedResponseSchema, undefined, options.signal);
+    if (response.id !== this.id) throw new PuteredError("Environment deletion response mismatch.", "PROTOCOL_ERROR");
+    return response;
   }
 }

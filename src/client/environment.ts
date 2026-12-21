@@ -11,7 +11,7 @@ import { assertEnvAndOutboundPolicy, callOptions, inputContract, mergeResources,
 import { asyncExecution } from "./execution.js";
 import { commandResult, type CommandResult } from "./command-output.js";
 import {
-  CommandHandle, loadCommandHandle, pipeCommand, startDetachedCommand, type GetCommandOptions,
+  CommandHandle, loadCommandHandle, pipeCommand, recoveryOptions, startDetachedCommand, type GetCommandOptions,
 } from "./commands.js";
 import { capturePreset, type CapturePresetOptions } from "./presets.js";
 import { EnvironmentTerminals } from "./terminals.js";
@@ -29,31 +29,25 @@ export type RunOptions = RunOptionsBase & (
 );
 export type ExecResult = CommandResult;
 
-const execKeys = ["async", "check", "requestId", "wait", "timeoutMs", "queueTimeoutMs", "resources", "signal"];
-const runKeys = [...execKeys, "cwd", "env", "stdin", "stdout", "stderr", "sudo", "detached"];
+const execKeys = new Set(["async", "check", "requestId", "wait", "timeoutMs", "queueTimeoutMs", "resources", "signal"]);
+const runKeys = new Set([...execKeys, "cwd", "env", "stdin", "stdout", "stderr", "sudo", "detached"]);
+const execFlags = ["async", "check"] as const;
+const runFlags = ["async", "check", "detached", "sudo"] as const;
+const stoppedResponseSchema = z.object({ id: z.string(), stopped: z.literal(true) });
+const deletedResponseSchema = z.object({ id: z.string(), deleted: z.literal(true) });
 
 function validateOptions(method: "run" | "exec", options: Record<string, unknown>): void {
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
   const keys = method === "run" ? runKeys : execKeys;
-  const unknown = Object.keys(options).filter(key => !keys.includes(key));
+  const unknown = Object.keys(options).filter(key => !keys.has(key));
   if (unknown.length)
     throw new PuteredError(`Unsupported ${method} options: ${unknown.join(", ")}.`, "INVALID_INPUT");
   if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
     throw new PuteredError("signal must be an AbortSignal.", "INVALID_INPUT");
-  const names = method === "run" ? ["async", "check", "detached", "sudo"] : ["async", "check"];
-  for (const name of names)
+  for (const name of method === "run" ? runFlags : execFlags)
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new PuteredError(`${name} must be a boolean.`, "INVALID_INPUT");
-}
-
-/** Caller IDs are supported by the direct server and force async submission. */
-function recoveryOptions(options: { requestId?: string; async?: boolean }): { requestId?: string } {
-  if (options.requestId === undefined) return {};
-  if (!z.string().uuid().safeParse(options.requestId).success || options.requestId !== options.requestId.toLowerCase())
-    throw new PuteredError("requestId must be a lowercase UUID.", "INVALID_INPUT");
-  if (options.async === false) throw new PuteredError("requestId requires async execution.", "INVALID_INPUT");
-  return { requestId: options.requestId };
 }
 
 export class Environment {
@@ -97,8 +91,10 @@ export class Environment {
   /** Save the selected filesystem scope and release local state. Finish or cancel
    * active commands/terminals first. Does not save live processes or RAM. */
   async stop(options: { signal?: AbortSignal } = {}): Promise<{ id: string; stopped: true }> {
-    return this.transport.request(`/environments/${this.id}/stop`, "POST",
-      z.object({ id: z.literal(this.id), stopped: z.literal(true) }), {}, options.signal);
+    const response = await this.transport.request(`/environments/${this.id}/stop`, "POST",
+      stoppedResponseSchema, {}, options.signal);
+    if (response.id !== this.id) throw new PuteredError("Environment response identity mismatch.", "PROTOCOL_ERROR");
+    return response;
   }
   /** Restore saved files now. exec/run also resume automatically on demand. */
   async resume(options: { signal?: AbortSignal } = {}): Promise<Environment> {
@@ -120,8 +116,10 @@ export class Environment {
   }
   /** Permanently delete this environment and its stored workspace data. */
   async delete(options: { signal?: AbortSignal } = {}): Promise<{ id: string; deleted: true }> {
-    return this.transport.request(`/environments/${this.id}`, "DELETE",
-      z.object({ id: z.literal(this.id), deleted: z.literal(true) }), undefined, options.signal);
+    const response = await this.transport.request(`/environments/${this.id}`, "DELETE",
+      deletedResponseSchema, undefined, options.signal);
+    if (response.id !== this.id) throw new PuteredError("Environment response identity mismatch.", "PROTOCOL_ERROR");
+    return response;
   }
   /** Stored settings from create/connect; no request or live health check. */
   describe(): DeepReadonly<EnvironmentRecord> { return freezeRecord(structuredClone(this.#record)); }
@@ -159,8 +157,11 @@ export class Environment {
       throw new PuteredError("Sudo is unsupported for direct Wasm Git.", "INVALID_INPUT");
     if (program === "git" && openStdin)
       throw new PuteredError("Interactive stdin is unsupported for direct Wasm Git.", "INVALID_INPUT");
-    const stdinBytes = typeof options.stdin === "string" ? Buffer.from(options.stdin)
-      : options.stdin instanceof Uint8Array ? Buffer.from(options.stdin) : undefined;
+    const stdinBytes = typeof options.stdin === "string"
+      ? Buffer.from(options.stdin, "utf8")
+      : options.stdin instanceof Uint8Array
+        ? (Buffer.isBuffer(options.stdin) ? options.stdin : Buffer.from(options.stdin.buffer, options.stdin.byteOffset, options.stdin.byteLength))
+        : undefined;
     if (stdinBytes && stdinBytes.byteLength > 64 * 1024)
       throw new PuteredError("Static stdin exceeds 64 KiB.", "PAYLOAD_TOO_LARGE");
     const command = inputContract(runCommandSchema, { program, args,
@@ -177,7 +178,7 @@ export class Environment {
     };
     const interactive = options.detached === true || options.stdout !== undefined || options.stderr !== undefined || openStdin;
     if (interactive) {
-      const handle = await this.startRun(input, options);
+      const handle = await startDetachedCommand(this.transport, this.id, input, options);
       if (options.detached) return handle;
       const result = await pipeCommand(handle, options);
       return commandResult(result, options.check ?? true);
@@ -186,8 +187,5 @@ export class Environment {
       ? await asyncExecution(this.transport, this.id, input, options.signal, "run", true)
       : await this.transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
     return commandResult(result, options.check ?? true);
-  }
-  private startRun(input: Record<string, unknown> & { requestId?: string }, options: RunOptions): Promise<CommandHandle> {
-    return startDetachedCommand(this.transport, this.id, input, options);
   }
 }

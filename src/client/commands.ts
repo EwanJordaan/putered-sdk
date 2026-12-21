@@ -19,13 +19,24 @@ export const snapshotSchema = commandJobBaseSchema.extend({
 });
 type CommandSnapshot = z.infer<typeof snapshotSchema>;
 
-export const commandTicketSchema = z.object({ jobId: z.string().uuid(), state: z.enum(["running", "completed", "failed"]), phase: z.enum(["queued", "running"]).optional(), commandPath: z.string().optional() });
+const uuidSchema = z.string().uuid();
+const inputAckSchema = z.object({ nextSequence: z.number().int().positive() });
+export const commandTicketSchema = z.object({ jobId: uuidSchema, state: z.enum(["running", "completed", "failed"]), phase: z.enum(["queued", "running"]).optional(), commandPath: z.string().optional() });
 export type OutputChunk = { stream: "stdout" | "stderr"; data: string };
 export type OutputBytesChunk = { stream: "stdout" | "stderr"; data: Uint8Array };
 export interface LogOptions { signal?: AbortSignal; acceptTruncation?: boolean }
 export interface GetCommandOptions { cursor?: number; signal?: AbortSignal }
 const commandSignalSchema = z.enum(["SIGTERM", "SIGKILL", "SIGINT", "SIGHUP", "SIGQUIT", "SIGSTOP", "SIGCONT"]);
 export type CommandSignal = z.infer<typeof commandSignalSchema>;
+
+/** Caller IDs are supported by the direct server and force async submission. */
+export function recoveryOptions(options: { requestId?: string; async?: boolean }): { requestId?: string } {
+  if (options.requestId === undefined) return {};
+  if (!uuidSchema.safeParse(options.requestId).success || options.requestId !== options.requestId.toLowerCase())
+    throw new PuteredError("requestId must be a lowercase UUID.", "INVALID_INPUT");
+  if (options.async === false) throw new PuteredError("requestId requires async execution.", "INVALID_INPUT");
+  return { requestId: options.requestId };
+}
 
 function decodeBase64(value: string): Uint8Array {
   const bytes = Buffer.from(value, "base64");
@@ -237,7 +248,9 @@ export class CommandHandle {
   }
   async writeStdin(input: string | Uint8Array): Promise<void> {
     if (this.stdinOpen === false) throw new PuteredError("Command stdin is closed.", "CONFLICT");
-    const bytes = Buffer.from(input);
+    const bytes = typeof input === "string"
+      ? Buffer.from(input, "utf8")
+      : Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
     if (!bytes.byteLength || bytes.byteLength > 32 * 1024) throw new PuteredError("Each stdin write must contain 1 to 32 KiB.", "INVALID_INPUT");
     await this.sendInput({ input: bytes.toString("base64") }, true);
   }
@@ -248,7 +261,7 @@ export class CommandHandle {
   private sendInput(value: { input: string } | { close: true }, stdinOpen: boolean): Promise<void> {
     return this.enqueueInput(async () => {
       const result = await this.transport.request(`${this.path}/input`, "POST",
-        z.object({ nextSequence: z.number().int().positive() }),
+        inputAckSchema,
         { sequence: this.nextInputSequence, ...value });
       if (result.nextSequence < this.nextInputSequence + 1)
         throw new PuteredError("Invalid command input sequence response.", "PROTOCOL_ERROR");
@@ -288,7 +301,7 @@ export function registerCommandTicket(transport: Transport, environmentId: strin
 }
 
 export async function loadCommandHandle(transport: Transport, environmentId: string, id: string, options: GetCommandOptions = {}): Promise<CommandHandle> {
-  if (!z.string().uuid().safeParse(id).success) throw new PuteredError("Command ID must be a UUID.", "INVALID_INPUT");
+  if (!uuidSchema.safeParse(id).success) throw new PuteredError("Command ID must be a UUID.", "INVALID_INPUT");
   const cursor = options.cursor ?? 0;
   if (!Number.isSafeInteger(cursor) || cursor < 0) throw new PuteredError("Invalid output cursor.", "INVALID_INPUT");
   let path = transport.commandPath(environmentId, id);

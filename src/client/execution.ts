@@ -6,13 +6,15 @@ import { parseWireError, type Transport } from "./transport.js";
 import { commandJobBaseSchema, commandTicketSchema, registerCommandTicket, snapshotSchema } from "./commands.js";
 import type { CallOptions } from "./input-contract.js";
 
+const asyncSubmissionResponseSchema = z.union([commandTicketSchema, execResultSchema]);
+
 /** Submit exactly once. Polling reads the saved result; it never replays execution. */
 export async function asyncExecution(transport: Transport, environmentId: string,
   input: ({ command: string; requestId?: string } | { program: string; args: string[]; requestId?: string }) &
     Pick<CallOptions, "timeoutMs" | "wait" | "resources" | "queueTimeoutMs"> & Record<string, unknown>,
   signal?: AbortSignal, endpoint: "exec" | "run" = "exec", cancelOnAbort = true): Promise<z.infer<typeof execResultSchema>> {
   const accepted = await transport.submitCommand(environmentId, endpoint,
-    z.union([commandTicketSchema, execResultSchema]), input, signal);
+    asyncSubmissionResponseSchema, input, signal);
   // Direct core servers may return their ordinary result instead of a job ticket.
   if ("stdout" in accepted) return accepted;
   const commandPath = registerCommandTicket(transport, environmentId, accepted, input.requestId);
