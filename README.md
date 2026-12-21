@@ -4,12 +4,12 @@ TypeScript SDK for [Putered](https://putered.com). Create persistent Linux envir
 
 Requires Node.js 22.13+ and an API key from the [Putered console](https://putered.com).
 
-## Experimental cell client (`@putered/sdk/celld`)
+## Cell client (`@putered/sdk/celld`)
 
-This branch also ships a prerelease cell client for the matching `experiment/celld-ts` server and gateway. Set `PUTERED_API_KEY` in your server process (never in browser code) and install the branch directly:
+The cell client requires a server and gateway that support the hybrid compute API. Set `PUTERED_API_KEY` in your server environment and keep it out of browser code.
 
 ```sh
-npm install github:EwanJordaan/putered-sdk#experiment/celld-ts
+npm install @putered/sdk
 ```
 
 ```ts
@@ -32,7 +32,7 @@ const cells = await client.list();
 
 - **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `isolation`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `cell.settings`.
 - **Commands, files, and lifecycle:** `cell.exec()` and `cell.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, and static `stdin` (string or `Uint8Array`), alongside `cell.files.*`, `cell.getCommand()`, `cell.stop()`, `cell.resume()`, `cell.delete()`, and `client.list()`.
-- **Hosted previews vs. direct servers:** Billing is not yet wired for the experimental server, so hosted cells run as unmetered previews restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct experimental servers additionally support `'trusted'` isolation, the `'celld'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
+- **Hosted cells** are unmetered and restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'celld'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
 
 For the standard server API, use the default `@putered/sdk` entry point below.
 
@@ -137,7 +137,7 @@ Configure defaults in `putered.config.json` in your working directory:
 ## Exports
 
 - `@putered/sdk` — `Putered`, `Environment`, `CommandHandle`, `TerminalSession`, `CommandError`, `PuteredError`
-- `@putered/sdk/celld` — experimental `Putered`, `Cell`, `CommandHandle`, `CommandError`, `PuteredError`, and workspace file helpers
+- `@putered/sdk/celld` — `Putered`, `Cell`, `CommandHandle`, `CommandError`, `PuteredError`, and workspace file helpers
 - `@putered/sdk/plugins` — `definePlugin`, `defineTool`, `defineAsset`
 - `@putered/sdk/packaging` — runtime artifact helpers
 - `@putered/sdk/build` — `buildPlugin` (requires optional `esbuild` and `typescript`)
