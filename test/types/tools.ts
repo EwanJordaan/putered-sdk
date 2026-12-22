@@ -138,7 +138,7 @@ for await (const chunk of recoverableCommand.logsBytes({ acceptTruncation: true 
 }
 await environment.getCommand(recoverableCommand.id, { cursor: recoverableCommand.outputCursor });
 
-// Experimental celld client types.
+// Hybrid celld client types.
 import { Putered as CelldPutered, type Cell } from "@putered/sdk/celld";
 const celld = new CelldPutered({ apiKey: "z".repeat(32), defaults: { compute: "small", timeoutMs: 10_000 } });
 const cell: Cell = await celld.create({ id: "cell_1", name: "demo", compute: { preset: "medium" }, isolation: "sandbox" });

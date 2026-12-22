@@ -102,6 +102,7 @@ test('cell create/connect/list/stop/resume handle undefined defaults, optional i
         });
       }
       if (init.method === 'GET' && path.endsWith('/environments')) {
+        assert.equal(new URL(url).searchParams.get('engine'), 'celld-ts');
         return Response.json({
           environments: [
             { engine: 'celld-ts', id: 'cell_custom', name: '  untrimmed  ', status: 'active', settings: { compute: { preset: 'large' }, extra: 1 } },

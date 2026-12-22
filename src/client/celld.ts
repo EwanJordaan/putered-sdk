@@ -208,7 +208,7 @@ function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
   return bytes.toString("base64");
 }
 
-/** Persistent cell client for the experiment/celld-ts server. */
+/** Persistent cell client for the hybrid compute server. */
 export class Putered {
   readonly #transport: Transport;
   readonly #defaults: CellSettings;
@@ -250,7 +250,7 @@ export class Putered {
     return new Cell(this.#transport, response);
   }
   async list({ signal }: Request = {}): Promise<Cell[]> {
-    const records = await this.#transport.request("/environments", "GET", listResponseSchema, undefined, signal);
+    const records = await this.#transport.request("/environments?engine=celld-ts", "GET", listResponseSchema, undefined, signal);
     return records.map(item => new Cell(this.#transport, item));
   }
 }
