@@ -236,11 +236,6 @@ function normalizeCompute(value: unknown): unknown {
   return value;
 }
 
-function assertBackendIsolation(backend?: ComputeBackend, isolation?: ComputeIsolation): void {
-  if (backend === "isolate" && isolation === "sandbox")
-    throw new PuteredError("Sandbox isolation requires the native backend.", "INVALID_INPUT");
-}
-
 function validateCommandOptions(method: "exec" | "run", options: Record<string, unknown>): void {
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
@@ -291,14 +286,12 @@ export class Putered {
     if (typeof apiKey !== "string" || apiKey.length < 32)
       throw new PuteredError("A valid Putered API key is required.", "INVALID_INPUT");
     const defaults = omitUndefined(parseInput(settingsInputSchema, options.defaults ?? {}));
-    assertBackendIsolation(defaults.backend, defaults.isolation);
     this.#defaults = defaults;
     this.#transport = new Transport(apiKey, options.fetch ?? fetch);
   }
   async create(options: CreateEnvironmentOptions = {}, { signal }: RequestOptions = {}): Promise<Environment> {
     const { id: requestedId, name: requestedName, ...overrides } = parseInput(createInputSchema, options);
     const selected = { ...this.#defaults, ...omitUndefined(overrides) };
-    assertBackendIsolation(selected.backend, selected.isolation);
     const wireSettings = selected.backend === undefined
       ? selected
       : { ...selected, backend: toWireBackend(selected.backend) };
@@ -366,10 +359,6 @@ export class Environment {
       timeoutMs: options.timeoutMs,
       queueTimeoutMs: options.queueTimeoutMs,
     }));
-    assertBackendIsolation(
-      payload.backend ?? this.#record.settings.backend,
-      payload.isolation ?? this.#record.settings.isolation,
-    );
     const wirePayload = payload.backend === undefined
       ? payload
       : { ...payload, backend: toWireBackend(payload.backend) };
@@ -403,10 +392,6 @@ export class Environment {
       timeoutMs: options.timeoutMs,
       queueTimeoutMs: options.queueTimeoutMs,
     }));
-    assertBackendIsolation(
-      meta.backend ?? this.#record.settings.backend,
-      meta.isolation ?? this.#record.settings.isolation,
-    );
     const wireMeta = meta.backend === undefined
       ? meta
       : { ...meta, backend: toWireBackend(meta.backend) };

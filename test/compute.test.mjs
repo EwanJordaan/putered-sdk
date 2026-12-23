@@ -52,12 +52,10 @@ test('compute settings are flat, checked, translate isolate backend, and stay pr
   assert.equal(env.settings.compute, 'small');
   assert.equal(env.settings.backend, 'isolate');
   assert.ok(!JSON.stringify(env).includes('hidden-value'));
-  await assert.rejects(client.create({ isolation: 'sandbox', backend: 'isolate' }), { code: 'INVALID_INPUT' });
   await assert.rejects(client.create({ backend: 'celld' }), { code: 'INVALID_INPUT' });
   await assert.rejects(client.create({ settings: {} }), { code: 'INVALID_INPUT' });
-  assert.throws(
+  assert.doesNotThrow(
     () => new Putered({ apiKey: 'z'.repeat(32), defaults: { isolation: 'sandbox', backend: 'isolate' } }),
-    error => error.code === 'INVALID_INPUT',
   );
   assert.equal(calls, 1);
 });
@@ -242,11 +240,6 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
   assert.equal(Buffer.concat(streamed).toString('utf8'), 'ok\n');
 
   const countBefore = requests.length;
-  // isolate + sandbox rejected both explicitly and via environment default isolation
-  await assert.rejects(env.exec('pwd', { backend: 'isolate', isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.exec('pwd', { backend: 'isolate' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.run('node', [], { backend: 'isolate', isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.run('node', [], { backend: 'isolate' }), { code: 'INVALID_INPUT' });
   // Internal backend name rejected on public API
   await assert.rejects(env.exec('pwd', { backend: 'celld', isolation: 'trusted' }), { code: 'INVALID_INPUT' });
   await assert.rejects(env.run('node', [], { backend: 'celld', isolation: 'trusted' }), { code: 'INVALID_INPUT' });
