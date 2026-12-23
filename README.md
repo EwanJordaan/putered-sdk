@@ -4,37 +4,37 @@ TypeScript SDK for [Putered](https://putered.com). Create persistent Linux envir
 
 Requires Node.js 22.13+ and an API key from the [Putered console](https://putered.com).
 
-## Cell client (`@putered/sdk/celld`)
+## Hybrid compute (`@putered/sdk`)
 
-The cell client requires a server and gateway that support the hybrid compute API. Set `PUTERED_API_KEY` in your server environment and keep it out of browser code.
+Create persistent environments with hybrid compute sizing and execution routing. Set `PUTERED_API_KEY` in your server environment and keep it out of browser code.
 
 ```sh
 npm install @putered/sdk
 ```
 
 ```ts
-import { Putered } from '@putered/sdk/celld';
+import { Putered } from '@putered/sdk';
 
 const client = new Putered({ defaults: { timeoutMs: 30_000 } });
-const cell = await client.create({ name: 'demo', compute: 'small', isolation: 'sandbox' });
+const env = await client.create({ name: 'demo', compute: 'small', isolation: 'sandbox' });
 
-await cell.files.write('hello.txt', 'Hello from Putered');
-console.log((await cell.exec('cat hello.txt')).stdout);
-console.log((await cell.run('node', ['-v'], { compute: 'medium' })).stdout);
+await env.files.write('hello.txt', 'Hello from Putered');
+console.log((await env.exec('cat hello.txt')).stdout);
+console.log((await env.run('node', ['-v'], { compute: 'medium' })).stdout);
 
-await cell.stop();
-const reopened = await client.connect(cell.id);
+await env.stop();
+const reopened = await client.connect(env.id);
 await reopened.resume();
 console.log(await reopened.files.read('hello.txt'));
 
-const cells = await client.list();
+const environments = await client.list();
 ```
 
-- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `isolation`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `cell.settings`.
-- **Commands, files, and lifecycle:** `cell.exec()` and `cell.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, and static `stdin` (string or `Uint8Array`), alongside `cell.files.*`, `cell.getCommand()`, `cell.stop()`, `cell.resume()`, `cell.delete()`, and `client.list()`.
-- **Hosted cells** require a compatible account and gateway. Hosted execution is restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'celld'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
+- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend` (`'auto' | 'isolate' | 'native'`), `isolation` (`'trusted' | 'sandbox'`), `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `env.settings`.
+- **Commands, files, and lifecycle:** `env.exec()` and `env.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, and static `stdin` (string or `Uint8Array`), alongside `env.files.*`, `env.getCommand()`, `env.stop()`, `env.resume()`, `env.delete()`, and `client.list()`.
+- **Hosted environments** require a compatible account and gateway. Hosted execution is restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'isolate'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
 
-For the standard server API, use the default `@putered/sdk` entry point below.
+For the standard `client.environments.*` API, see [Basic usage](#basic-usage) below.
 
 ## Installation
 
@@ -136,8 +136,7 @@ Configure defaults in `putered.config.json` in your working directory:
 
 ## Exports
 
-- `@putered/sdk` — `Putered`, `Environment`, `CommandHandle`, `TerminalSession`, `CommandError`, `PuteredError`
-- `@putered/sdk/celld` — `Putered`, `Cell`, `CommandHandle`, `CommandError`, `PuteredError`, and workspace file helpers
+- `@putered/sdk` — `Putered`, `ComputeEnvironment`, `Environment`, `CommandHandle`, `TerminalSession`, `CommandError`, `PuteredError`, and workspace file helpers
 - `@putered/sdk/plugins` — `definePlugin`, `defineTool`, `defineAsset`
 - `@putered/sdk/packaging` — runtime artifact helpers
 - `@putered/sdk/build` — `buildPlugin` (requires optional `esbuild` and `typescript`)

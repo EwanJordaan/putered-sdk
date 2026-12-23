@@ -138,19 +138,22 @@ for await (const chunk of recoverableCommand.logsBytes({ acceptTruncation: true 
 }
 await environment.getCommand(recoverableCommand.id, { cursor: recoverableCommand.outputCursor });
 
-// Hybrid celld client types.
-import { Putered as CelldPutered, type Cell } from "@putered/sdk/celld";
-const celld = new CelldPutered({ apiKey: "z".repeat(32), defaults: { compute: "small", timeoutMs: 10_000 } });
-const cell: Cell = await celld.create({ id: "cell_1", name: "demo", compute: { preset: "medium" }, isolation: "sandbox" });
-const cells: Cell[] = await celld.list();
-const celldExec = await cell.exec("echo hi", { compute: { mode: "auto" }, backend: "native", isolation: "sandbox", cwd: "/workspace", env: { A: "1" }, stdin: "hi" });
-const celldTier: string | undefined = celldExec.execution?.tier;
-const celldHandle: CommandHandle = await cell.run("node", ["-v"], { detached: true, compute: { vcpu: 1, memoryMiB: 1024 } });
-void cells; void celldTier; void celldHandle;
-// @ts-expect-error Cell commands use compute instead of legacy resources.
-await cell.exec("pwd", { resources: { cpu: 1 } });
-// @ts-expect-error Cell commands do not support sudo.
-await cell.run("node", [], { sudo: true });
-// @ts-expect-error Cell commands only support static stdin.
-await cell.run("node", [], { detached: true, stdin: true });
+// Hybrid compute client types on the default @putered/sdk entry point.
+import type { ComputeBackend, ComputeEnvironment } from "@putered/sdk";
+const hybridClient = new Putered({ apiKey: "z".repeat(32), defaults: { compute: "small", timeoutMs: 10_000 } });
+const computeEnv: ComputeEnvironment = await hybridClient.create({ id: "env_1", name: "demo", compute: { preset: "medium" }, isolation: "sandbox" });
+const computeEnvs: ComputeEnvironment[] = await hybridClient.list();
+const isolateBackend: ComputeBackend = "isolate";
+const hybridExec = await computeEnv.exec("echo hi", { compute: { mode: "auto" }, backend: "native", isolation: "sandbox", cwd: "/workspace", env: { A: "1" }, stdin: "hi" });
+const hybridTier: string | undefined = hybridExec.execution?.tier;
+const hybridHandle: CommandHandle = await computeEnv.run("node", ["-v"], { detached: true, compute: { vcpu: 1, memoryMiB: 1024 } });
+void computeEnvs; void isolateBackend; void hybridTier; void hybridHandle;
+// @ts-expect-error Compute commands use compute instead of legacy resources.
+await computeEnv.exec("pwd", { resources: { cpu: 1 } });
+// @ts-expect-error Compute commands do not support sudo.
+await computeEnv.run("node", [], { sudo: true });
+// @ts-expect-error Compute commands only support static stdin.
+await computeEnv.run("node", [], { detached: true, stdin: true });
+// @ts-expect-error Internal backend names are not accepted on the public SDK.
+await computeEnv.exec("pwd", { backend: "celld" });
 

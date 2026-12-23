@@ -12,13 +12,44 @@ import { Environment } from "./environment.js";
 import { assertEnvAndOutboundPolicy, assertNetworkPreserved, inputContract, mergeResources } from "./input-contract.js";
 import { loadSdkConfig, type SdkConfig } from "./config.js";
 import { environmentResponseSchema } from "./responses.js";
+import {
+  ComputeEnvironment,
+  connectComputeEnvironment,
+  createComputeEnvironment,
+  listComputeEnvironments,
+  parseComputeDefaults,
+  type ComputeBackend,
+  type ComputeExecOptions,
+  type ComputeExecResult,
+  type ComputeIsolation,
+  type ComputeRecordSettings,
+  type ComputeRequestOptions,
+  type ComputeRunOptions,
+  type ComputeSettings,
+  type ComputeSpec,
+  type CreateComputeOptions,
+} from "./compute.js";
 
 export { Tools } from "./tools.js";
 export type { ToolReference, ToolUseOptions } from "./tools.js";
 export { Environment } from "./environment.js";
 export type { ExecOptions, ExecResult, RunOptions } from "./environment.js";
+export { ComputeEnvironment } from "./compute.js";
+export type {
+  ComputeBackend,
+  ComputeExecOptions,
+  ComputeExecResult,
+  ComputeIsolation,
+  ComputeRecordSettings,
+  ComputeRequestOptions,
+  ComputeRunOptions,
+  ComputeSettings,
+  ComputeSpec,
+  CreateComputeOptions,
+} from "./compute.js";
 export type { CallOptions } from "./input-contract.js";
 export { CommandError } from "./command-output.js";
+export type { CommandResult } from "./command-output.js";
 export { CommandHandle } from "./commands.js";
 export type { CommandSignal, OutputChunk, OutputBytesChunk, LogOptions, GetCommandOptions } from "./commands.js";
 export { TerminalSession } from "./terminals.js";
@@ -100,7 +131,16 @@ function checkEnvironmentResponse(request: z.output<typeof createEnvironmentSche
   }
 }
 
+export interface PuteredOptions {
+  apiKey?: string;
+  defaults?: ComputeSettings;
+  fetch?: typeof fetch;
+  config?: SdkConfig | string;
+}
+
 export class Putered {
+  readonly #transport: Transport;
+  readonly #defaults: ComputeSettings;
   readonly tools: Tools;
   readonly assets: Assets;
   readonly presets: Presets;
@@ -108,14 +148,17 @@ export class Putered {
     create(options?: EnvironmentOptions): Promise<Environment>;
     connect(id: string, options?: { signal?: AbortSignal }): Promise<Environment>;
   };
-  constructor(options: { apiKey: string; fetch?: typeof fetch; config?: SdkConfig | string }) {
+  constructor(options: PuteredOptions = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options))
       throw new PuteredError("Invalid Putered client options.", "INVALID_INPUT");
     if ((options as { baseUrl?: unknown }).baseUrl !== undefined)
       throw new PuteredError("Custom Putered base URL is not supported.", "INVALID_INPUT");
-    if (typeof options.apiKey !== "string" || options.apiKey.length < 32)
+    const apiKey = options.apiKey ?? process.env.PUTERED_API_KEY;
+    if (typeof apiKey !== "string" || apiKey.length < 32)
       throw new PuteredError("Putered API key must be at least 32 characters.", "INVALID_INPUT");
-    const transport = new Transport(options.apiKey, options.fetch ?? fetch);
+    this.#defaults = parseComputeDefaults(options.defaults);
+    const transport = new Transport(apiKey, options.fetch ?? fetch);
+    this.#transport = transport;
     const config = loadSdkConfig(options.config);
     const checkNetwork = (network: EnvironmentRecord["settings"]["network"]) => {
       if (config.network?.mode === "disabled" && network?.mode === "internet")
@@ -145,5 +188,14 @@ export class Putered {
         return new Environment(transport, record, config.resources);
       },
     };
+  }
+  create(options: CreateComputeOptions = {}, request: ComputeRequestOptions = {}): Promise<ComputeEnvironment> {
+    return createComputeEnvironment(this.#transport, this.#defaults, options, request);
+  }
+  connect(environmentId: string, request: ComputeRequestOptions = {}): Promise<ComputeEnvironment> {
+    return connectComputeEnvironment(this.#transport, environmentId, request);
+  }
+  list(request: ComputeRequestOptions = {}): Promise<ComputeEnvironment[]> {
+    return listComputeEnvironments(this.#transport, request);
   }
 }
