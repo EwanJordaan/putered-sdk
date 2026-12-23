@@ -23,11 +23,11 @@ test('SDK identifies its installed version on JSON, upload and download requests
 test('upgrade failures retain the readable message and HTTP status without replay', async () => {
   let requests = 0;
   const message = 'Putered SDK 0.1.4 is no longer supported. Upgrade to @putered/sdk@0.2.0 or newer.';
-  const client = new Putered({ apiKey: 'x'.repeat(32), config: {}, fetch: async () => {
+  const client = new Putered({ apiKey: 'x'.repeat(32), fetch: async () => {
     requests++;
     return Response.json({ error: message, code: 'PROTOCOL_ERROR' }, { status: 426 });
   } });
-  await assert.rejects(client.environments.create(), error =>
+  await assert.rejects(client.create(), error =>
     error.code === 'PROTOCOL_ERROR' && error.status === 426 && error.message === message);
   assert.equal(requests, 1);
 });

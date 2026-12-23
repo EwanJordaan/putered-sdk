@@ -8,8 +8,8 @@ const path = `/environments/${id}/commands/${jobId}`;
 const result = { stdout: 'ok', stdoutBase64: 'b2s=', stderr: '', exitCode: 0, durationMs: 1, hostDurationMs: 2 };
 const snapshot = (cursor, output, extra = {}) => ({ id: jobId, environmentId: id,
   state: 'completed', createdAt: 1, cursor, output, result, httpStatus: 200, ...extra });
-const client = fetch => new Putered({ apiKey: 'x'.repeat(32), config: {}, fetch });
-const record = { id, tools: [], settings: {} };
+const client = fetch => new Putered({ apiKey: 'x'.repeat(32), fetch });
+const record = { id, status: 'active', settings: {} };
 
 test('writable sinks and logsBytes preserve non-UTF8 bytes on both streams', async () => {
   const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0, 0xc3]);
@@ -22,7 +22,7 @@ test('writable sinks and logsBytes preserve non-UTF8 bytes on both streams', asy
     if (url.includes('/commands/')) return Response.json(snapshot(bytes.length * 2, output));
     return Response.json(record);
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const stdout = [], stderr = [];
   const sink = chunks => new Writable({ write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk)); done(); } });
   await env.run('python', [], { stdout: sink(stdout), stderr: sink(stderr) });
@@ -44,7 +44,7 @@ test('truncated history fails explicitly, then resumes retained logs and exposes
       ? snapshot(10, [{ stream: 'stdout', data: 'b2s=' }], { reset: true })
       : snapshot(10, []));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.getCommand(jobId);
   await assert.rejects(async () => { for await (const _ of handle.logs()) {} }, { code: 'CONFLICT' });
   assert.equal(handle.outputCursor, 0);
@@ -68,7 +68,7 @@ test('a live iterator can recover after encountering a reset', async () => {
     return Response.json(++polls === 1 ? snapshot(0, [], { state: 'running' })
       : snapshot(10, [{ stream: 'stdout', data: 'b2s=' }], { reset: true }));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.getCommand(jobId);
   await assert.rejects(async () => { for await (const _ of handle.logs()) {} }, { code: 'CONFLICT' });
   const chunks = [];
@@ -86,7 +86,7 @@ test('caller IDs survive a lost submission response for exec, async run and deta
       }
       return Response.json(url.includes('/execution-jobs/') ? snapshot(0, []) : record);
     });
-    const env = await sdk.environments.connect(id);
+    const env = await sdk.connect(id);
     await assert.rejects(kind === 'exec' ? env.exec('side-effect', { requestId: jobId })
       : env.run('python', [], { requestId: jobId, ...(kind === 'detached' ? { detached: true } : {}) }),
     { code: 'NETWORK_ERROR', requestId: jobId, environmentId: id, commandId: undefined });
@@ -113,7 +113,7 @@ test('caller IDs work on successful submissions and reject substituted tickets',
         });
         return Response.json(url.includes('/commands/') ? snapshot(0, []) : record);
       });
-      const env = await sdk.environments.connect(id);
+      const env = await sdk.connect(id);
       const operation = kind === 'exec' ? env.exec('test', { requestId: jobId })
         : env.run('python', [], { requestId: jobId,
           ...(kind === 'detached' ? { detached: true } : {}),
@@ -135,7 +135,7 @@ test('text logs decode UTF-8 across frames and keep streams separate', async () 
     { stream: 'stderr', data: 'b2s=' },
     { stream: 'stdout', data: emoji.subarray(2).toString('base64') },
   ]) : record));
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.getCommand(jobId);
   const chunks = [];
   for await (const chunk of handle.logs()) chunks.push(chunk);
@@ -150,7 +150,7 @@ test('stopping a byte iterator preserves the cursor before unconsumed frames', a
       ? [{ stream: 'stdout', data: 'YQ==' }, { stream: 'stdout', data: 'Yg==' }]
       : [{ stream: 'stdout', data: 'Yg==' }]));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.getCommand(jobId);
   for await (const chunk of handle.logsBytes()) {
     assert.equal(Buffer.from(chunk.data).toString(), 'a');
@@ -173,7 +173,7 @@ test('detached handles keep credentials private and share a cancellable wait', a
     polls++;
     return Response.json(snapshot(0, [], { result: { ...result, exitCode: 1 } }));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.run('python', [], { detached: true });
   for (const obj of [sdk, env, handle]) {
     assert.ok(!JSON.stringify(obj).includes('private-var'));
@@ -196,10 +196,10 @@ test('detached handles keep credentials private and share a cancellable wait', a
 test('invalid options name the field before dispatch', async () => {
   let calls = 0;
   const sdk = client(async () => { calls++; return Response.json(record); });
-  const env = await sdk.environments.connect(id);
-  await assert.rejects(env.exec('pwd', { cwd: '/workspace', env: {} }), /cwd, env/);
+  const env = await sdk.connect(id);
+  await assert.rejects(env.exec('pwd', { bogus: true }), /bogus/);
   await assert.rejects(env.run('node', [], { detatched: true }), /detatched/);
-  await assert.rejects(env.run('node', [], { resources: { memoryMiB: -1 } }), /resources.memoryMiB/);
+  await assert.rejects(env.run('node', [], { resources: { memoryMiB: -1 } }), /compute/);
   await assert.rejects(env.exec('pwd', { timeoutMs: -1 }), /timeoutMs/);
   assert.equal(calls, 1);
 });
@@ -210,7 +210,7 @@ test('collection failures carry the accepted ticket and environment', async () =
     if (url.includes('/commands/')) throw new Error('lost connection');
     return Response.json(record);
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const expected = { code: 'NETWORK_ERROR', environmentId: id, commandId: jobId };
   await assert.rejects(env.exec('pwd', { requestId: jobId }), { ...expected, requestId: jobId });
   const handle = await env.run('node', [], { detached: true });
@@ -228,7 +228,7 @@ test('cancelling the last waiter stops its fetch and allows a fresh wait', async
     }
     return Response.json(snapshot(0, []));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.run('node', [], { detached: true });
   const controller = new AbortController();
   const waiting = handle.wait({ signal: controller.signal });
@@ -249,7 +249,7 @@ test('CommandHandle.wait clears rejected poll immediately for microtask retries 
     }
     return Response.json(snapshot(0, []));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const handle = await env.run('node', [], { detached: true });
 
   const first = handle.wait();
@@ -286,7 +286,7 @@ test('aborting wait on a detached handle with stdout sink cancels outputPump wit
     }
     return Response.json(snapshot(0, []));
   });
-  const env = await sdk.environments.connect(id);
+  const env = await sdk.connect(id);
   const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
   const handle = await env.run('node', [], { detached: true, stdout: sink });
   const controller = new AbortController();
@@ -308,7 +308,7 @@ test('idempotent resubmission accepts completed and failed command tickets', asy
         ? snapshot(0, [])
         : snapshot(0, [], { state: 'failed', httpStatus: 500, error: 'boom', result: { error: 'boom', code: 'EXECUTION_FAILED' } }));
     });
-    const env = await sdk.environments.connect(id);
+    const env = await sdk.connect(id);
     if (state === 'completed') {
       assert.equal((await env.exec('echo ok', { requestId: jobId })).stdout, 'ok');
       const handle = await env.run('echo', ['ok'], { detached: true, requestId: jobId });

@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { Putered, PuteredError } from '../dist/client/sdk.js';
 
 async function files(fetch) {
-  const sdk = new Putered({ apiKey: 'a'.repeat(32), config: {}, fetch: (url, init) =>
-    url.endsWith('/environments') ? Response.json({ id: 'env_test', settings: {}, tools: [] }) : fetch(url, init) });
-  return (await sdk.environments.create()).files;
+  const sdk = new Putered({ apiKey: 'a'.repeat(32), fetch: (url, init) =>
+    url.endsWith('/environments') ? Response.json({ id: 'env_test', status: 'active', settings: {} }) : fetch(url, init) });
+  return (await sdk.create()).files;
 }
 
 test('files encode special names, keep bytes intact and reject oversized batches locally', async () => {
