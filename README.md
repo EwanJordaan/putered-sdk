@@ -1,16 +1,18 @@
 # @putered/sdk
 
-TypeScript SDK for [Putered](https://putered.com). Create persistent Linux environments, run commands or typed tools, and reconnect to saved workspaces by ID.
+TypeScript SDK for [Putered](https://putered.com). Create persistent hybrid-compute environments, read and edit workspace files, stream command output, and reconnect by ID.
 
 Requires Node.js 22.13+ and an API key from the [Putered console](https://putered.com).
 
-## Hybrid compute (`@putered/sdk`)
-
-Create persistent environments with hybrid compute sizing and execution routing. Set `PUTERED_API_KEY` in your server environment and keep it out of browser code.
+## Installation
 
 ```sh
 npm install @putered/sdk
 ```
+
+## Quick start
+
+Set `PUTERED_API_KEY` in your server environment (never in browser code):
 
 ```ts
 import { Putered } from '@putered/sdk';
@@ -30,123 +32,38 @@ console.log(await reopened.files.read('hello.txt'));
 const environments = await client.list();
 ```
 
-- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend` (`'auto' | 'isolate' | 'native'`), `isolation` (`'trusted' | 'sandbox'`), `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `env.settings`.
-- **Commands, files, and lifecycle:** `env.exec()` and `env.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, and static `stdin` (string or `Uint8Array`), alongside `env.files.*`, `env.getCommand()`, `env.stop()`, `env.resume()`, `env.delete()`, and `client.list()`.
-- **Hosted environments** require a compatible account and gateway. Hosted execution is restricted to `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'isolate'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
+## Environments & compute
 
-For the standard `client.environments.*` API, see [Basic usage](#basic-usage) below.
+- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `isolation`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `env.settings`.
+- **Compute sizing:** pass `'auto'`, a preset (`'nano' | 'small' | 'medium' | 'large' | 'xlarge'`), `{ mode: 'auto' }`, `{ preset }`, or granular limits `{ vcpu, memoryMiB }` per environment or per command.
+- **Execution routing:** `backend` selects `'auto'` (default), `'isolate'`, or `'native'`. `isolation` selects `'sandbox'` or `'trusted'`.
+- **Commands, streaming, and lifecycle:** `env.exec()` and `env.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, static `stdin` (string or `Uint8Array`), writable `stdout`/`stderr` streams, `detached: true` (`CommandHandle`), `requestId`, `env.getCommand()`, `env.stop()`, `env.resume()`, `env.delete()`, and `client.list()`.
+- **Hosted environments** require a compatible account and gateway. Hosted execution uses `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'isolate'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
 
-## Installation
+## Workspace files
 
-```sh
-npm install @putered/sdk
-```
-
-<details>
-<summary>Build a local tarball from source</summary>
-
-```sh
-git clone https://github.com/EwanJordaan/putered-sdk.git
-cd putered-sdk
-npm ci
-npm run build
-npm pack
-```
-
-Install the tarball with `npm install /path/to/putered-sdk-<version>.tgz`.
-
-</details>
-
-See [Workspace files](docs/sdk.md#workspace-files-05) for transfers, batch edits, search and watching.
-
-## Basic usage
-
-Set `PUTERED_API_KEY` in your server environment (never in browser code):
+`env.files` operates directly on the environment's `/workspace` directory:
 
 ```ts
-import { Putered } from '@putered/sdk';
-
-const putered = new Putered({
-  apiKey: process.env.PUTERED_API_KEY!,
-});
-
-const env = await putered.environments.create({ name: 'my-agent' });
-
-await env.files.write('hello.txt', 'hello');
-console.log(await env.files.read('hello.txt')); // => hello
-console.log((await env.run('git', ['status', '--short'])).output);
-
-// Save this ID to reconnect later:
-console.log(env.id); // => env_...
+await env.files.writeMany({ 'src/a.ts': 'export const a = 1', 'README.md': 'Demo' });
+const { version } = await env.files.stat('src/a.ts');
+await env.files.edit('src/a.ts', { oldText: 'a = 1', newText: 'a = 2' }, { version });
+console.log(await env.files.tree('.', { format: 'text', exclude: ['node_modules', '.git'] }));
+const hits = await env.files.search('export', { include: '**/*.ts', limit: 50 });
 ```
 
-Reconnect to the same files in a later process:
-
-```ts
-const reopened = await putered.environments.connect(env.id);
-console.log((await reopened.exec('cat hello.txt')).output); // => hello
-```
-
-Hosted compute requires an active subscription and available credits.
-
-## Persistence
-
-Set `persistence` at creation time to control what survives `stop()` and `resume()`:
-
-| Policy | Saved state |
-| --- | --- |
-| `'full'` *(default)* | `/workspace`, mutable home/Node/Python state, and private OCI filesystem |
-| `'workspace'` | `/workspace` only |
-| `'workspace-and-dependencies'` | `/workspace` plus standard Node and Python package directories |
-| `'none'` | Nothing; mutable state is discarded on stop or shutdown |
-| `{ mode: 'custom', include, exclude }` | Explicit absolute guest subtrees (exclusions win) |
-
-```ts
-const env = await putered.environments.create({
-  persistence: 'workspace-and-dependencies',
-});
-
-await env.stop();
-const resumed = await env.resume(); // Or call exec()/run() to resume on demand.
-```
-
-> **Migrating from `0.2.0`:** replace `settings.saveScope: 'workspace-only'` with `persistence: 'workspace'`, and `'entire-environment'` with `persistence: 'full'`. `saveScope` is no longer accepted.
-
-## Execution backends & resources
-
-Configure defaults in `putered.config.json` in your working directory:
-
-```json
-{
-  "persistence": "workspace",
-  "execution": {
-    "default": "native",
-    "programs": { "git": "v8" }
-  },
-  "resources": {
-    "cpu": 0.5,
-    "memoryMiB": 512
-  }
-}
-```
-
-- `execution` selects `'native'`, `'v8'`, or `'auto'` per environment or per direct `run()` program (separate from `settings.execution`, which sets security policy).
-- `resources` can be overridden per command (`env.exec('npm run build', { resources: { cpu: 1, memoryMiB: 1024 } })`). CPU shares fairly up to the cap; RAM is a hard ceiling. Current hosted sizes cap at `1 vCPU / 1024 MiB`.
-- Explicit `environments.create()` options override `putered.config.json` defaults, except an offline `network` policy.
+See [Workspace files](docs/sdk.md#workspace-files-05) for transfers, batch edits, search, and watching.
 
 ## Exports
 
-- `@putered/sdk` — `Putered`, `ComputeEnvironment`, `Environment`, `CommandHandle`, `TerminalSession`, `CommandError`, `PuteredError`, and workspace file helpers
+- `@putered/sdk` — `Putered`, `Environment`, `CommandHandle`, `CommandError`, `PuteredError`, and workspace file helpers
 - `@putered/sdk/plugins` — `definePlugin`, `defineTool`, `defineAsset`
 - `@putered/sdk/packaging` — runtime artifact helpers
 - `@putered/sdk/build` — `buildPlugin` (requires optional `esbuild` and `typescript`)
 
-## Docs & examples
+## Docs
 
 - [Documentation](https://putered.com/documentation)
 - [SDK guide](docs/sdk.md)
 - [HTTP API contract](docs/api-contract.md)
-- [Stored binaries & assets](docs/assets.md)
-- [Response contracts](docs/sdk-response-contracts.md)
 - [Publishing](docs/publishing.md)
-- [SDK examples](examples/sdk/README.md) · [Vibes](examples/vibes/README.md) · [Typed tools](examples/typed-tools/README.md) · [Stored assets](examples/stored-assets/README.md)

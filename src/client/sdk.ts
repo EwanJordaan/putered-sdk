@@ -1,153 +1,287 @@
-export * from "./files.js";
+import { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import { createEnvironmentSchema, environmentSchema, type EnvironmentRecord } from "../tool-contract.js";
-import { canonical, type ToolMap } from "../tool-definition.js";
 import { PuteredError } from "../errors.js";
-import { samePersistence, type Persistence } from "../persistence-contract.js";
-import { Transport } from "./transport.js";
-import { Assets } from "./assets.js";
-import { Presets } from "./presets.js";
-import { Tools, type ToolReference } from "./tools.js";
-import { Environment } from "./environment.js";
-import { assertEnvAndOutboundPolicy, assertNetworkPreserved, inputContract, mergeResources } from "./input-contract.js";
-import { loadSdkConfig, type SdkConfig } from "./config.js";
-import { environmentResponseSchema } from "./responses.js";
+import { canonical } from "../json.js";
+import { commandResult, type CommandResult } from "./command-output.js";
 import {
-  ComputeEnvironment,
-  connectComputeEnvironment,
-  createComputeEnvironment,
-  listComputeEnvironments,
-  parseComputeDefaults,
-  type ComputeBackend,
-  type ComputeExecOptions,
-  type ComputeExecResult,
-  type ComputeIsolation,
-  type ComputeRecordSettings,
-  type ComputeRequestOptions,
-  type ComputeRunOptions,
-  type ComputeSettings,
-  type ComputeSpec,
-  type CreateComputeOptions,
-} from "./compute.js";
+  CommandHandle, loadCommandHandle, pipeCommand, recoveryOptions, startDetachedCommand, type GetCommandOptions,
+} from "./commands.js";
+import { asyncExecution } from "./execution.js";
+import { EnvironmentFiles } from "./files.js";
+import { execResultSchema } from "./responses.js";
+import { Transport } from "./transport.js";
 
-export { Tools } from "./tools.js";
-export type { ToolReference, ToolUseOptions } from "./tools.js";
-export { Environment } from "./environment.js";
-export type { ExecOptions, ExecResult, RunOptions } from "./environment.js";
-export { ComputeEnvironment } from "./compute.js";
-export type {
-  ComputeBackend,
-  ComputeExecOptions,
-  ComputeExecResult,
-  ComputeIsolation,
-  ComputeRecordSettings,
-  ComputeRequestOptions,
-  ComputeRunOptions,
-  ComputeSettings,
-  ComputeSpec,
-  CreateComputeOptions,
-} from "./compute.js";
-export type { CallOptions } from "./input-contract.js";
+export { PuteredError, ERROR_CODES } from "../errors.js";
+export type { ErrorCode } from "../errors.js";
 export { CommandError } from "./command-output.js";
 export type { CommandResult } from "./command-output.js";
 export { CommandHandle } from "./commands.js";
 export type { CommandSignal, OutputChunk, OutputBytesChunk, LogOptions, GetCommandOptions } from "./commands.js";
-export { TerminalSession } from "./terminals.js";
-export type { TerminalState } from "./terminals.js";
-export { PuteredError, ERROR_CODES } from "../errors.js";
-export type { ErrorCode } from "../errors.js";
-export type { AssetReference, AssetPlatform } from "../asset-contract.js";
-export type { AssetUploadOptions } from "./assets.js";
-export type { Preset, PresetSaveScope } from "../preset-contract.js";
-export type { CapturePresetOptions, PresetRequestOptions, PresetTransferOptions, PresetUploadOptions, PresetDownloadOptions } from "./presets.js";
-export type { Persistence } from "../persistence-contract.js";
-export type { OutboundPolicy } from "../outbound-policy.js";
-export type { SdkConfig } from "./config.js";
-export type { InternetPolicy, NetworkRuntime } from "../network-policy.js";
+export * from "./files.js";
 
-export interface EnvironmentOptions {
-  persistence?: Persistence;
-  /** Default execution backend preference for commands in the new environment. */
-  execution?: z.input<typeof createEnvironmentSchema>["execution"];
-  /** Optional display name, trimmed to 1–100 characters. Supported by hosted accounts. */
+const WIRE_ENGINE = "celld-ts";
+
+const idSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+const nameInputSchema = z.string().trim().min(1).max(128);
+const nameResponseSchema = z.string().min(1).max(128);
+const computePresetSchema = z.enum(["nano", "small", "medium", "large", "xlarge"]);
+const backendSchema = z.enum(["auto", "isolate", "native"]);
+const wireBackendResponseSchema = z.enum(["auto", "isolate", "native", "celld"]).transform(
+  (value): ComputeBackend => (value === "celld" ? "isolate" : value),
+);
+const isolationSchema = z.enum(["trusted", "sandbox"]);
+const timeoutSchema = z.int().min(1).max(300000);
+const envSchema = z.record(
+  z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+  z.string().refine(value => !value.includes("\0"), "Environment values must not contain NUL."),
+).refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= 64 * 1024, "Environment variables exceed 64 KiB.");
+
+const cwdSchema = z.string().min(1).refine(
+  value => !value.includes("\0") && (value === "/workspace" || value.startsWith("/workspace/")) && !value.split("/").includes(".."),
+  "Working directory must stay inside /workspace.",
+).optional();
+
+const stdinBase64Schema = z.string().max(87384).refine(
+  value => value.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)
+    && Buffer.from(value, "base64").toString("base64") === value,
+  "stdinBase64 must be canonical base64.",
+).optional();
+
+const computeInputSchema = z.union([
+  z.literal("auto"),
+  computePresetSchema,
+  z.strictObject({ mode: z.literal("auto") }),
+  z.strictObject({ preset: computePresetSchema }),
+  z.strictObject({ vcpu: z.number().min(0.1).max(16), memoryMiB: z.int().min(64).max(16384) }),
+]);
+
+const computeResponseSchema = z.union([
+  z.literal("auto"),
+  computePresetSchema,
+  z.object({ mode: z.literal("auto") }),
+  z.object({ preset: computePresetSchema }),
+  z.object({ vcpu: z.number().positive(), memoryMiB: z.number().positive() }),
+]);
+
+const settingsInputSchema = z.strictObject({
+  compute: computeInputSchema.optional(),
+  backend: backendSchema.optional(),
+  isolation: isolationSchema.optional(),
+  env: envSchema.optional(),
+  timeoutMs: timeoutSchema.optional(),
+});
+
+const createInputSchema = settingsInputSchema.extend({
+  id: idSchema.optional(),
+  name: nameInputSchema.optional(),
+});
+
+const settingsResponseSchema = z.looseObject({
+  compute: computeResponseSchema.optional(),
+  backend: wireBackendResponseSchema.optional(),
+  isolation: isolationSchema.optional(),
+  env: envSchema.optional(),
+  timeoutMs: timeoutSchema.optional(),
+});
+
+const recordSchema = z.object({
+  engine: z.string().optional(),
+  id: idSchema,
+  name: nameResponseSchema.optional(),
+  settings: settingsResponseSchema.default({}),
+  status: z.enum(["active", "stopped"]),
+});
+
+const listResponseSchema = z.union([
+  z.array(recordSchema),
+  z.object({ environments: z.array(recordSchema) }).transform(value => value.environments),
+]);
+
+const deletedResponseSchema = z.object({ id: idSchema, deleted: z.literal(true) });
+
+const commandMetaSchema = z.strictObject({
+  compute: computeInputSchema.optional(),
+  backend: backendSchema.optional(),
+  isolation: isolationSchema.optional(),
+  timeoutMs: timeoutSchema.optional(),
+  queueTimeoutMs: timeoutSchema.optional(),
+});
+
+const execPayloadSchema = commandMetaSchema.extend({
+  cwd: cwdSchema,
+  env: envSchema.optional(),
+  stdinBase64: stdinBase64Schema,
+});
+
+const runCommandSchema = z.strictObject({
+  program: z.string().min(1).max(256).refine(
+    value => !value.includes("\0") && value.trim() === value,
+    "Program must be a non-empty name or path without NUL.",
+  ),
+  args: z.array(z.string().refine(value => !value.includes("\0"), "Arguments must not contain NUL.")).max(4096).default([]),
+  cwd: cwdSchema,
+  env: envSchema.optional(),
+  stdinBase64: stdinBase64Schema,
+}).superRefine((value, context) => {
+  if (Buffer.byteLength(JSON.stringify({ program: value.program, args: value.args }), "utf8") > 65536)
+    context.addIssue({ code: "custom", message: "Program and arguments exceed 64 KiB." });
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 256 * 1024)
+    context.addIssue({ code: "custom", message: "Command input exceeds 256 KiB." });
+  if (value.stdinBase64 && Buffer.from(value.stdinBase64, "base64").byteLength > 64 * 1024)
+    context.addIssue({ code: "custom", message: "Command stdin exceeds 64 KiB." });
+});
+
+export type ComputePreset = "nano" | "small" | "medium" | "large" | "xlarge";
+export type ComputeSpec =
+  | "auto"
+  | ComputePreset
+  | { mode: "auto" }
+  | { preset: ComputePreset }
+  | { vcpu: number; memoryMiB: number };
+export type ComputeBackend = "auto" | "isolate" | "native";
+export type ComputeIsolation = "trusted" | "sandbox";
+
+export interface EnvironmentSettings {
+  compute?: ComputeSpec;
+  backend?: ComputeBackend;
+  isolation?: ComputeIsolation;
+  env?: Readonly<Record<string, string>>;
+  timeoutMs?: number;
+}
+
+export interface CreateEnvironmentOptions extends EnvironmentSettings {
+  id?: string;
   name?: string;
-  template?: string;
-  tools?: readonly ToolReference<ToolMap | null>[];
-  settings?: z.input<typeof createEnvironmentSchema>["settings"];
-  /** Environment variables stored for commands in this environment. */
-  env?: z.input<typeof createEnvironmentSchema>["env"];
-  /** Outbound HTTP request policy for this environment. */
-  networkPolicy?: z.input<typeof createEnvironmentSchema>["networkPolicy"];
-}
-function environmentRequest(value: EnvironmentOptions, config: SdkConfig) {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new PuteredError("Unknown or invalid environment creation option.", "INVALID_INPUT");
-  const { tools, settings, ...rest } = value;
-  const settingsObject = settings !== undefined && typeof settings === "object" && settings !== null && !Array.isArray(settings)
-    ? settings : undefined;
-  const persistence = value.persistence === undefined ? config.persistence : value.persistence;
-  const execution = value.execution === undefined ? config.execution : value.execution;
-  const requestedNetwork = settingsObject?.network;
-  const network = config.network?.mode === "internet" && requestedNetwork?.mode === "internet"
-    ? { ...config.network, ...requestedNetwork } : requestedNetwork ?? config.network;
-  const resources = mergeResources(config.resources, settingsObject?.resources);
-  return inputContract(createEnvironmentSchema, {
-    ...rest,
-    ...(persistence === undefined ? {} : { persistence }),
-    ...(execution === undefined ? {} : { execution }),
-    ...(tools === undefined ? {} : { tools: Array.isArray(tools) ? tools.map(tool => tool?.id) : tools }),
-    settings: settings !== undefined && !settingsObject ? settings : {
-      ...settingsObject,
-      ...(Object.keys(resources).length ? { resources } : {}),
-      ...(network === undefined ? {} : { network }),
-    },
-  });
 }
 
-function checkEnvironmentResponse(request: z.output<typeof createEnvironmentSchema>, record: EnvironmentRecord): void {
-  if (request.persistence !== undefined && (record.persistence === undefined || !samePersistence(request.persistence, record.persistence)))
-    throw new PuteredError("Environment response does not preserve the requested persistence policy.", "PROTOCOL_ERROR");
-  const expectedExecution = request.execution === undefined ? undefined
-    : { default: request.execution.default ?? "native", ...(request.execution.programs === undefined ? {} : { programs: request.execution.programs }) };
-  if (expectedExecution !== undefined && canonical(expectedExecution) !== canonical(record.execution ?? null))
-    throw new PuteredError("Environment response does not preserve the requested execution preference.", "PROTOCOL_ERROR");
-  if (request.name !== undefined && record.name !== request.name)
-    throw new PuteredError("Environment response does not match the requested name.", "PROTOCOL_ERROR");
-  assertEnvAndOutboundPolicy(request, record);
-  if (request.tools && canonical([...new Set(request.tools)].sort()) !== canonical([...record.tools].sort()))
-    throw new PuteredError("Environment response does not match the requested tools.", "PROTOCOL_ERROR");
-  for (const key of ["git", "execution", "timeoutMs", "resources"] as const)
-    if (request.settings?.[key] !== undefined && canonical(request.settings[key]) !== canonical(record.settings[key] ?? null))
-      throw new PuteredError("Environment response does not match the requested settings.", "PROTOCOL_ERROR");
-  const wanted = request.settings?.network;
-  const actual = record.settings.network;
-  if (wanted) {
-    if (wanted.mode !== actual?.mode)
-      throw new PuteredError("Environment response does not preserve the requested network policy.", "PROTOCOL_ERROR");
-    assertNetworkPreserved(wanted, actual, "PROTOCOL_ERROR", {
-      rules: "Environment response does not preserve the requested network policy.",
-      limit: "Environment response does not preserve the requested network policy.",
-    });
-  }
+export interface EnvironmentRecordSettings {
+  compute?: ComputeSpec;
+  backend?: ComputeBackend;
+  isolation?: ComputeIsolation;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  [key: string]: unknown;
+}
+
+export interface EnvironmentRecord {
+  engine?: string;
+  id: string;
+  name?: string;
+  settings: EnvironmentRecordSettings;
+  status: "active" | "stopped";
 }
 
 export interface PuteredOptions {
   apiKey?: string;
-  defaults?: ComputeSettings;
+  defaults?: EnvironmentSettings;
   fetch?: typeof fetch;
-  config?: SdkConfig | string;
 }
 
+export type RequestOptions = { signal?: AbortSignal };
+export type ExecResult = CommandResult;
+
+export interface ExecOptions {
+  compute?: ComputeSpec;
+  backend?: ComputeBackend;
+  isolation?: ComputeIsolation;
+  cwd?: string;
+  env?: Readonly<Record<string, string>>;
+  stdin?: string | Uint8Array;
+  timeoutMs?: number;
+  queueTimeoutMs?: number;
+  async?: boolean;
+  check?: boolean;
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
+export interface RunOptions extends ExecOptions {
+  stdout?: Writable;
+  stderr?: Writable;
+  detached?: boolean;
+}
+
+const execKeys = new Set([
+  "compute", "backend", "isolation", "cwd", "env", "stdin",
+  "timeoutMs", "queueTimeoutMs", "async", "check", "requestId", "signal",
+]);
+const runKeys = new Set([...execKeys, "stdout", "stderr", "detached"]);
+const execFlags = ["async", "check"] as const;
+const runFlags = ["async", "check", "detached"] as const;
+
+function parseInput<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+    throw new PuteredError(`${path}${issue?.message ?? "Invalid input."}`, "INVALID_INPUT");
+  }
+  return parsed.data;
+}
+
+function omitUndefined<T extends Record<string, unknown>>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
+}
+
+function toWireBackend(backend: ComputeBackend | undefined): "auto" | "celld" | "native" | undefined {
+  return backend === "isolate" ? "celld" : backend;
+}
+
+function normalizeCompute(value: unknown): unknown {
+  if (value === "auto" || (typeof value === "object" && value !== null && (value as { mode?: unknown }).mode === "auto"))
+    return "auto";
+  if (typeof value === "object" && value !== null && typeof (value as { preset?: unknown }).preset === "string")
+    return (value as { preset: string }).preset;
+  return value;
+}
+
+function assertBackendIsolation(backend?: ComputeBackend, isolation?: ComputeIsolation): void {
+  if (backend === "isolate" && isolation === "sandbox")
+    throw new PuteredError("Sandbox isolation requires the native backend.", "INVALID_INPUT");
+}
+
+function validateCommandOptions(method: "exec" | "run", options: Record<string, unknown>): void {
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
+  if ("resources" in options)
+    throw new PuteredError("Commands use compute instead of resources.", "INVALID_INPUT");
+  if ("sudo" in options)
+    throw new PuteredError("sudo is not supported.", "INVALID_INPUT");
+  const keys = method === "run" ? runKeys : execKeys;
+  const unknown = Object.keys(options).filter(key => !keys.has(key));
+  if (unknown.length)
+    throw new PuteredError(`Unsupported ${method} options: ${unknown.join(", ")}.`, "INVALID_INPUT");
+  if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
+    throw new PuteredError("signal must be an AbortSignal.", "INVALID_INPUT");
+  for (const flag of method === "run" ? runFlags : execFlags)
+    if (options[flag] !== undefined && typeof options[flag] !== "boolean")
+      throw new PuteredError(`${flag} must be a boolean.`, "INVALID_INPUT");
+  if (options.stdin === true || options.stdin instanceof Readable)
+    throw new PuteredError("Commands only support static string or Uint8Array stdin.", "INVALID_INPUT");
+  if (options.stdin !== undefined && typeof options.stdin !== "string" && !(options.stdin instanceof Uint8Array))
+    throw new PuteredError("stdin must be a string or Uint8Array.", "INVALID_INPUT");
+  if (method === "run") {
+    for (const sink of [options.stdout, options.stderr])
+      if (sink !== undefined && !(sink instanceof Writable))
+        throw new PuteredError("stdout and stderr must be writable streams.", "INVALID_INPUT");
+  }
+}
+
+function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
+  if (stdin === undefined) return undefined;
+  const bytes = typeof stdin === "string"
+    ? Buffer.from(stdin, "utf8")
+    : Buffer.isBuffer(stdin) ? stdin : Buffer.from(stdin.buffer, stdin.byteOffset, stdin.byteLength);
+  if (bytes.byteLength > 64 * 1024)
+    throw new PuteredError("Static stdin exceeds 64 KiB.", "PAYLOAD_TOO_LARGE");
+  return bytes.toString("base64");
+}
+
+/** Putered SDK client for persistent hybrid-compute environments. */
 export class Putered {
   readonly #transport: Transport;
-  readonly #defaults: ComputeSettings;
-  readonly tools: Tools;
-  readonly assets: Assets;
-  readonly presets: Presets;
-  readonly environments: {
-    create(options?: EnvironmentOptions): Promise<Environment>;
-    connect(id: string, options?: { signal?: AbortSignal }): Promise<Environment>;
-  };
+  readonly #defaults: EnvironmentSettings;
   constructor(options: PuteredOptions = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options))
       throw new PuteredError("Invalid Putered client options.", "INVALID_INPUT");
@@ -155,47 +289,157 @@ export class Putered {
       throw new PuteredError("Custom Putered base URL is not supported.", "INVALID_INPUT");
     const apiKey = options.apiKey ?? process.env.PUTERED_API_KEY;
     if (typeof apiKey !== "string" || apiKey.length < 32)
-      throw new PuteredError("Putered API key must be at least 32 characters.", "INVALID_INPUT");
-    this.#defaults = parseComputeDefaults(options.defaults);
-    const transport = new Transport(apiKey, options.fetch ?? fetch);
+      throw new PuteredError("A valid Putered API key is required.", "INVALID_INPUT");
+    const defaults = omitUndefined(parseInput(settingsInputSchema, options.defaults ?? {}));
+    assertBackendIsolation(defaults.backend, defaults.isolation);
+    this.#defaults = defaults;
+    this.#transport = new Transport(apiKey, options.fetch ?? fetch);
+  }
+  async create(options: CreateEnvironmentOptions = {}, { signal }: RequestOptions = {}): Promise<Environment> {
+    const { id: requestedId, name: requestedName, ...overrides } = parseInput(createInputSchema, options);
+    const selected = { ...this.#defaults, ...omitUndefined(overrides) };
+    assertBackendIsolation(selected.backend, selected.isolation);
+    const wireSettings = selected.backend === undefined
+      ? selected
+      : { ...selected, backend: toWireBackend(selected.backend) };
+    const response = await this.#transport.request("/environments", "POST", recordSchema, {
+      engine: WIRE_ENGINE,
+      ...(requestedId ? { id: requestedId } : {}),
+      ...(requestedName ? { name: requestedName } : {}),
+      settings: wireSettings,
+    }, signal);
+    if (requestedId && response.id !== requestedId)
+      throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
+    if (requestedName && response.name !== requestedName)
+      throw new PuteredError("Environment name mismatch.", "PROTOCOL_ERROR");
+    for (const key of Object.keys(selected) as (keyof EnvironmentSettings)[]) {
+      const wanted = selected[key];
+      if (wanted === undefined) continue;
+      const expected = key === "compute" ? normalizeCompute(wanted) : wanted;
+      const actual = key === "compute" ? normalizeCompute(response.settings.compute ?? null) : (response.settings[key] ?? null);
+      if (canonical(expected) !== canonical(actual))
+        throw new PuteredError(`Server did not preserve ${key}.`, "PROTOCOL_ERROR");
+    }
+    return new Environment(this.#transport, response);
+  }
+  async connect(environmentId: string, { signal }: RequestOptions = {}): Promise<Environment> {
+    const key = parseInput(idSchema, environmentId);
+    const response = await this.#transport.request(`/environments/${key}`, "GET", recordSchema, undefined, signal);
+    if (response.id !== key) throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
+    return new Environment(this.#transport, response);
+  }
+  async list({ signal }: RequestOptions = {}): Promise<Environment[]> {
+    const records = await this.#transport.request(`/environments?engine=${WIRE_ENGINE}`, "GET", listResponseSchema, undefined, signal);
+    return records.map(item => new Environment(this.#transport, item));
+  }
+}
+
+export class Environment {
+  #record: EnvironmentRecord;
+  readonly #transport: Transport;
+  readonly id: string;
+  readonly files: EnvironmentFiles;
+  constructor(transport: Transport, info: EnvironmentRecord) {
+    this.#record = info;
     this.#transport = transport;
-    const config = loadSdkConfig(options.config);
-    const checkNetwork = (network: EnvironmentRecord["settings"]["network"]) => {
-      if (config.network?.mode === "disabled" && network?.mode === "internet")
-        throw new PuteredError("SDK config disables internet. Use an offline environment.", "POLICY_DENIED");
-      assertNetworkPreserved(config.network, network, "POLICY_DENIED", {
-        rules: "Environment network rules do not preserve this SDK's configured restrictions.",
-        limit: "Environment network limit exceeds this SDK's configured limit.",
-      });
+    this.id = info.id;
+    this.files = new EnvironmentFiles(transport, info.id);
+  }
+  get name(): string | undefined { return this.#record.name; }
+  get settings(): EnvironmentRecordSettings { return structuredClone(this.#record.settings); }
+  get status(): "active" | "stopped" { return this.#record.status; }
+  getCommand(id: string, options: GetCommandOptions = {}): Promise<CommandHandle> {
+    return loadCommandHandle(this.#transport, this.id, id, options);
+  }
+  async exec(command: string, options: ExecOptions = {}): Promise<CommandResult> {
+    if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 64 * 1024)
+      throw new PuteredError("Command must be nonempty and no larger than 64 KiB.", "INVALID_INPUT");
+    validateCommandOptions("exec", options as Record<string, unknown>);
+    const stdinBase64 = encodeStaticStdin(options.stdin);
+    const payload = parseInput(execPayloadSchema, omitUndefined({
+      compute: options.compute,
+      backend: options.backend,
+      isolation: options.isolation,
+      cwd: options.cwd,
+      env: options.env,
+      stdinBase64,
+      timeoutMs: options.timeoutMs,
+      queueTimeoutMs: options.queueTimeoutMs,
+    }));
+    assertBackendIsolation(
+      payload.backend ?? this.#record.settings.backend,
+      payload.isolation ?? this.#record.settings.isolation,
+    );
+    const wirePayload = payload.backend === undefined
+      ? payload
+      : { ...payload, backend: toWireBackend(payload.backend) };
+    const input = {
+      command,
+      ...wirePayload,
+      ...recoveryOptions(options),
     };
-    this.tools = new Tools(transport);
-    this.assets = new Assets(transport);
-    this.presets = new Presets(transport);
-    this.environments = {
-      create: async (value = {}) => {
-        const request = environmentRequest(value, config);
-        checkNetwork(request.settings?.network);
-        const record = await transport.request("/environments", "POST", environmentResponseSchema, request);
-        checkEnvironmentResponse(request, record);
-        checkNetwork(record.settings.network);
-        return new Environment(transport, record, config.resources);
-      },
-      connect: async (id, options = {}) => {
-        inputContract(environmentSchema.shape.id, id);
-        const record = await transport.request(`/environments/${id}`, "GET", environmentResponseSchema, undefined, options.signal);
-        if (record.id !== id) throw new PuteredError("Environment response ID mismatch.", "PROTOCOL_ERROR");
-        checkNetwork(record.settings.network);
-        return new Environment(transport, record, config.resources);
-      },
+    const result = options.async || options.requestId !== undefined
+      ? await asyncExecution(this.#transport, this.id, input, options.signal, "exec", true)
+      : await this.#transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, options.signal);
+    return commandResult(result, options.check ?? true);
+  }
+  run(program: string, args: readonly string[] | undefined, options: RunOptions & { detached: true }): Promise<CommandHandle>;
+  run(program: string, args?: readonly string[], options?: RunOptions & { detached?: false | undefined }): Promise<CommandResult>;
+  run(program: string, args?: readonly string[], options?: RunOptions): Promise<CommandResult | CommandHandle>;
+  async run(program: string, args: readonly string[] = [], options: RunOptions = {}): Promise<CommandResult | CommandHandle> {
+    validateCommandOptions("run", options as Record<string, unknown>);
+    const stdinBase64 = encodeStaticStdin(options.stdin);
+    const command = parseInput(runCommandSchema, omitUndefined({
+      program,
+      args,
+      cwd: options.cwd,
+      env: options.env,
+      stdinBase64,
+    }));
+    const meta = parseInput(commandMetaSchema, omitUndefined({
+      compute: options.compute,
+      backend: options.backend,
+      isolation: options.isolation,
+      timeoutMs: options.timeoutMs,
+      queueTimeoutMs: options.queueTimeoutMs,
+    }));
+    assertBackendIsolation(
+      meta.backend ?? this.#record.settings.backend,
+      meta.isolation ?? this.#record.settings.isolation,
+    );
+    const wireMeta = meta.backend === undefined
+      ? meta
+      : { ...meta, backend: toWireBackend(meta.backend) };
+    const input = {
+      ...command,
+      ...wireMeta,
+      ...recoveryOptions(options),
     };
+    const interactive = options.detached === true || options.stdout !== undefined || options.stderr !== undefined;
+    if (interactive) {
+      const handle = await startDetachedCommand(this.#transport, this.id, input, options);
+      if (options.detached) return handle;
+      const result = await pipeCommand(handle, options);
+      return commandResult(result, options.check ?? true);
+    }
+    const result = options.async || options.requestId !== undefined
+      ? await asyncExecution(this.#transport, this.id, input, options.signal, "run", true)
+      : await this.#transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
+    return commandResult(result, options.check ?? true);
   }
-  create(options: CreateComputeOptions = {}, request: ComputeRequestOptions = {}): Promise<ComputeEnvironment> {
-    return createComputeEnvironment(this.#transport, this.#defaults, options, request);
+  private async transition(action: "stop" | "resume", { signal }: RequestOptions): Promise<this> {
+    const expectedStatus = action === "stop" ? "stopped" : "active";
+    const response = await this.#transport.request(`/environments/${this.id}/${action}`, "POST", recordSchema, {}, signal);
+    if (response.id !== this.id || response.status !== expectedStatus)
+      throw new PuteredError("Environment transition response mismatch.", "PROTOCOL_ERROR");
+    this.#record = response;
+    return this;
   }
-  connect(environmentId: string, request: ComputeRequestOptions = {}): Promise<ComputeEnvironment> {
-    return connectComputeEnvironment(this.#transport, environmentId, request);
-  }
-  list(request: ComputeRequestOptions = {}): Promise<ComputeEnvironment[]> {
-    return listComputeEnvironments(this.#transport, request);
+  stop(options: RequestOptions = {}): Promise<this> { return this.transition("stop", options); }
+  resume(options: RequestOptions = {}): Promise<this> { return this.transition("resume", options); }
+  async delete(options: RequestOptions = {}): Promise<{ id: string; deleted: true }> {
+    const response = await this.#transport.request(`/environments/${this.id}`, "DELETE", deletedResponseSchema, undefined, options.signal);
+    if (response.id !== this.id) throw new PuteredError("Environment deletion response mismatch.", "PROTOCOL_ERROR");
+    return response;
   }
 }

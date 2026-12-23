@@ -7,8 +7,7 @@
     "dist",
     "LICENSE",
     "NOTICE",
-    "README.md",
-    "putered.config.example.json"
+    "README.md"
   ],
   "bin": {
     "putered": "dist/client/cli.js"
