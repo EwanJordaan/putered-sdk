@@ -40,7 +40,7 @@ export const presetResponseSchema = presetSchema.extend({
 const count = z.number().int().nonnegative();
 const duration = z.number().nonnegative();
 export const executionMetricsSchema = z.object({
-  tier: z.string(),
+  tier: z.string().transform(value => value === "celld" ? "isolate" : value),
   computeMode: z.string(),
   preset: z.string().optional(),
   reservedVcpu: z.number().nonnegative(),

@@ -12,21 +12,18 @@ import { asyncExecution } from "./execution.js";
 import { EnvironmentFiles } from "./files.js";
 import { inputContract } from "./input-contract.js";
 import { execResultSchema } from "./responses.js";
-import { Transport } from "./transport.js";
+import type { Transport } from "./transport.js";
 
-export { PuteredError, ERROR_CODES } from "../errors.js";
-export type { ErrorCode } from "../errors.js";
-export { CommandError } from "./command-output.js";
-export type { CommandResult } from "./command-output.js";
-export { CommandHandle } from "./commands.js";
-export type { CommandSignal, OutputChunk, OutputBytesChunk, LogOptions, GetCommandOptions } from "./commands.js";
-export * from "./files.js";
+const WIRE_ENGINE = "celld-ts";
 
 const idSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
 const nameInputSchema = z.string().trim().min(1).max(128);
 const nameResponseSchema = z.string().min(1).max(128);
 const computePresetSchema = z.enum(["nano", "small", "medium", "large", "xlarge"]);
-const backendSchema = z.enum(["auto", "celld", "native"]);
+const backendSchema = z.enum(["auto", "isolate", "native"]);
+const wireBackendResponseSchema = z.enum(["auto", "isolate", "native", "celld"]).transform(
+  (value): ComputeBackend => (value === "celld" ? "isolate" : value),
+);
 const isolationSchema = z.enum(["trusted", "sandbox"]);
 const timeoutSchema = z.int().min(1).max(300000);
 
@@ -61,14 +58,14 @@ const createInputSchema = settingsInputSchema.extend({
 
 const settingsResponseSchema = z.looseObject({
   compute: computeResponseSchema.optional(),
-  backend: backendSchema.optional(),
+  backend: wireBackendResponseSchema.optional(),
   isolation: isolationSchema.optional(),
   env: environmentVariablesSchema.optional(),
   timeoutMs: timeoutSchema.optional(),
 });
 
 const recordSchema = z.object({
-  engine: z.literal("celld-ts"),
+  engine: z.string().optional(),
   id: idSchema,
   name: nameResponseSchema.optional(),
   settings: settingsResponseSchema.default({}),
@@ -96,7 +93,7 @@ const execPayloadSchema = commandMetaSchema.extend({
   stdinBase64: runCommandSchema.shape.stdinBase64,
 });
 
-const cellRunCommandSchema = z.strictObject({
+const computeRunCommandSchema = z.strictObject({
   ...runCommandSchema.shape,
   program: z.string().min(1).max(256).refine(
     value => !value.includes("\0") && value.trim() === value,
@@ -115,18 +112,47 @@ const cellRunCommandSchema = z.strictObject({
     context.addIssue({ code: "custom", message: "Static stdin and open stdin are mutually exclusive." });
 });
 
-export type CellCompute = z.input<typeof computeInputSchema>;
-export type CellBackend = z.input<typeof backendSchema>;
-export type CellIsolation = z.input<typeof isolationSchema>;
-export type CellSettings = z.input<typeof settingsInputSchema>;
-export type CellOptions = z.input<typeof createInputSchema>;
-export type CellRecordSettings = z.output<typeof settingsResponseSchema>;
-export type CellExecResult = CommandResult;
+export type ComputePreset = "nano" | "small" | "medium" | "large" | "xlarge";
+export type ComputeSpec =
+  | "auto"
+  | ComputePreset
+  | { mode: "auto" }
+  | { preset: ComputePreset }
+  | { vcpu: number; memoryMiB: number };
+export type ComputeBackend = "auto" | "isolate" | "native";
+export type ComputeIsolation = "trusted" | "sandbox";
+export interface ComputeSettings {
+  compute?: ComputeSpec;
+  backend?: ComputeBackend;
+  isolation?: ComputeIsolation;
+  env?: Readonly<Record<string, string>>;
+  timeoutMs?: number;
+}
+export interface CreateComputeOptions extends ComputeSettings {
+  id?: string;
+  name?: string;
+}
+export interface ComputeRecordSettings {
+  compute?: ComputeSpec;
+  backend?: ComputeBackend;
+  isolation?: ComputeIsolation;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  [key: string]: unknown;
+}
+export interface ComputeEnvironmentRecord {
+  engine?: string;
+  id: string;
+  name?: string;
+  settings: ComputeRecordSettings;
+  status: "active" | "stopped";
+}
+export type ComputeExecResult = CommandResult;
 
-export interface CellExecOptions {
-  compute?: CellCompute;
-  backend?: CellBackend;
-  isolation?: CellIsolation;
+export interface ComputeExecOptions {
+  compute?: ComputeSpec;
+  backend?: ComputeBackend;
+  isolation?: ComputeIsolation;
   cwd?: string;
   env?: Readonly<Record<string, string>>;
   stdin?: string | Uint8Array;
@@ -138,13 +164,13 @@ export interface CellExecOptions {
   signal?: AbortSignal;
 }
 
-export interface CellRunOptions extends CellExecOptions {
+export interface ComputeRunOptions extends ComputeExecOptions {
   stdout?: Writable;
   stderr?: Writable;
   detached?: boolean;
 }
 
-type Request = { signal?: AbortSignal };
+export type ComputeRequestOptions = { signal?: AbortSignal };
 
 const execKeys = new Set([
   "compute", "backend", "isolation", "cwd", "env", "stdin",
@@ -158,6 +184,10 @@ function omitUndefined<T extends Record<string, unknown>>(value: T): Partial<T> 
   return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
 }
 
+function toWireBackend(backend: ComputeBackend | undefined): "auto" | "celld" | "native" | undefined {
+  return backend === "isolate" ? "celld" : backend;
+}
+
 function normalizeCompute(value: unknown): unknown {
   if (value === "auto" || (typeof value === "object" && value !== null && (value as { mode?: unknown }).mode === "auto"))
     return "auto";
@@ -166,18 +196,18 @@ function normalizeCompute(value: unknown): unknown {
   return value;
 }
 
-function assertBackendIsolation(backend?: CellBackend, isolation?: CellIsolation): void {
-  if (backend === "celld" && isolation === "sandbox")
+function assertBackendIsolation(backend?: ComputeBackend, isolation?: ComputeIsolation): void {
+  if (backend === "isolate" && isolation === "sandbox")
     throw new PuteredError("Sandbox isolation requires the native backend.", "INVALID_INPUT");
 }
 
-function validateCellCommandOptions(method: "exec" | "run", options: Record<string, unknown>): void {
+function validateComputeCommandOptions(method: "exec" | "run", options: Record<string, unknown>): void {
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new PuteredError(`${method} options must be an object.`, "INVALID_INPUT");
   if ("resources" in options)
-    throw new PuteredError("Cell commands use compute instead of resources.", "INVALID_INPUT");
+    throw new PuteredError("Compute commands use compute instead of resources.", "INVALID_INPUT");
   if ("sudo" in options)
-    throw new PuteredError("sudo is not supported on Cell commands.", "INVALID_INPUT");
+    throw new PuteredError("sudo is not supported on compute commands.", "INVALID_INPUT");
   const keys = method === "run" ? runKeys : execKeys;
   const unknown = Object.keys(options).filter(key => !keys.has(key));
   if (unknown.length)
@@ -188,7 +218,7 @@ function validateCellCommandOptions(method: "exec" | "run", options: Record<stri
     if (options[flag] !== undefined && typeof options[flag] !== "boolean")
       throw new PuteredError(`${flag} must be a boolean.`, "INVALID_INPUT");
   if (options.stdin === true || options.stdin instanceof Readable)
-    throw new PuteredError("Cell commands only support static string or Uint8Array stdin.", "INVALID_INPUT");
+    throw new PuteredError("Compute commands only support static string or Uint8Array stdin.", "INVALID_INPUT");
   if (options.stdin !== undefined && typeof options.stdin !== "string" && !(options.stdin instanceof Uint8Array))
     throw new PuteredError("stdin must be a string or Uint8Array.", "INVALID_INPUT");
   if (method === "run") {
@@ -208,74 +238,85 @@ function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
   return bytes.toString("base64");
 }
 
-/** Persistent cell client for the hybrid compute server. */
-export class Putered {
-  readonly #transport: Transport;
-  readonly #defaults: CellSettings;
-  constructor({ apiKey = process.env.PUTERED_API_KEY, defaults = {}, fetch: fetcher = fetch }:
-    { apiKey?: string; defaults?: CellSettings; fetch?: typeof fetch } = {}) {
-    if (typeof apiKey !== "string" || apiKey.length < 32)
-      throw new PuteredError("A valid Putered API key is required.", "INVALID_INPUT");
-    this.#defaults = omitUndefined(inputContract(settingsInputSchema, defaults));
-    this.#transport = new Transport(apiKey, fetcher);
-  }
-  async create(options: CellOptions = {}, { signal }: Request = {}): Promise<Cell> {
-    const { id: requestedId, name: requestedName, ...overrides } = inputContract(createInputSchema, options);
-    const selected = { ...this.#defaults, ...omitUndefined(overrides) };
-    assertBackendIsolation(selected.backend, selected.isolation);
-    const response = await this.#transport.request("/environments", "POST", recordSchema, {
-      engine: "celld-ts",
-      ...(requestedId ? { id: requestedId } : {}),
-      ...(requestedName ? { name: requestedName } : {}),
-      settings: selected,
-    }, signal);
-    if (requestedId && response.id !== requestedId)
-      throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
-    if (requestedName && response.name !== requestedName)
-      throw new PuteredError("Environment name mismatch.", "PROTOCOL_ERROR");
-    for (const key of Object.keys(selected) as (keyof CellSettings)[]) {
-      const wanted = selected[key];
-      if (wanted === undefined) continue;
-      const expected = key === "compute" ? normalizeCompute(wanted) : wanted;
-      const actual = key === "compute" ? normalizeCompute(response.settings.compute ?? null) : (response.settings[key] ?? null);
-      if (canonical(expected) !== canonical(actual))
-        throw new PuteredError(`Server did not preserve ${key}.`, "PROTOCOL_ERROR");
-    }
-    return new Cell(this.#transport, response);
-  }
-  async connect(environmentId: string, { signal }: Request = {}): Promise<Cell> {
-    const key = inputContract(idSchema, environmentId);
-    const response = await this.#transport.request(`/environments/${key}`, "GET", recordSchema, undefined, signal);
-    if (response.id !== key) throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
-    return new Cell(this.#transport, response);
-  }
-  async list({ signal }: Request = {}): Promise<Cell[]> {
-    const records = await this.#transport.request("/environments?engine=celld-ts", "GET", listResponseSchema, undefined, signal);
-    return records.map(item => new Cell(this.#transport, item));
-  }
+export function parseComputeDefaults(defaults: ComputeSettings = {}): ComputeSettings {
+  const parsed = omitUndefined(inputContract(settingsInputSchema, defaults));
+  assertBackendIsolation(parsed.backend, parsed.isolation);
+  return parsed;
 }
 
-export class Cell {
-  #record: z.output<typeof recordSchema>;
+export async function createComputeEnvironment(
+  transport: Transport,
+  defaults: ComputeSettings,
+  options: CreateComputeOptions = {},
+  { signal }: ComputeRequestOptions = {},
+): Promise<ComputeEnvironment> {
+  const { id: requestedId, name: requestedName, ...overrides } = inputContract(createInputSchema, options);
+  const selected = { ...defaults, ...omitUndefined(overrides) };
+  assertBackendIsolation(selected.backend, selected.isolation);
+  const wireSettings = selected.backend === undefined
+    ? selected
+    : { ...selected, backend: toWireBackend(selected.backend) };
+  const response = await transport.request("/environments", "POST", recordSchema, {
+    engine: WIRE_ENGINE,
+    ...(requestedId ? { id: requestedId } : {}),
+    ...(requestedName ? { name: requestedName } : {}),
+    settings: wireSettings,
+  }, signal);
+  if (requestedId && response.id !== requestedId)
+    throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
+  if (requestedName && response.name !== requestedName)
+    throw new PuteredError("Environment name mismatch.", "PROTOCOL_ERROR");
+  for (const key of Object.keys(selected) as (keyof ComputeSettings)[]) {
+    const wanted = selected[key];
+    if (wanted === undefined) continue;
+    const expected = key === "compute" ? normalizeCompute(wanted) : wanted;
+    const actual = key === "compute" ? normalizeCompute(response.settings.compute ?? null) : (response.settings[key] ?? null);
+    if (canonical(expected) !== canonical(actual))
+      throw new PuteredError(`Server did not preserve ${key}.`, "PROTOCOL_ERROR");
+  }
+  return new ComputeEnvironment(transport, response);
+}
+
+export async function connectComputeEnvironment(
+  transport: Transport,
+  environmentId: string,
+  { signal }: ComputeRequestOptions = {},
+): Promise<ComputeEnvironment> {
+  const key = inputContract(idSchema, environmentId);
+  const response = await transport.request(`/environments/${key}`, "GET", recordSchema, undefined, signal);
+  if (response.id !== key) throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
+  return new ComputeEnvironment(transport, response);
+}
+
+export async function listComputeEnvironments(
+  transport: Transport,
+  { signal }: ComputeRequestOptions = {},
+): Promise<ComputeEnvironment[]> {
+  const records = await transport.request(`/environments?engine=${WIRE_ENGINE}`, "GET", listResponseSchema, undefined, signal);
+  return records.map(item => new ComputeEnvironment(transport, item));
+}
+
+export class ComputeEnvironment {
+  #record: ComputeEnvironmentRecord;
   readonly #transport: Transport;
   readonly id: string;
   readonly files: EnvironmentFiles;
-  constructor(transport: Transport, info: z.output<typeof recordSchema>) {
+  constructor(transport: Transport, info: ComputeEnvironmentRecord) {
     this.#record = info;
     this.#transport = transport;
     this.id = info.id;
     this.files = new EnvironmentFiles(transport, info.id);
   }
   get name(): string | undefined { return this.#record.name; }
-  get settings(): CellRecordSettings { return structuredClone(this.#record.settings); }
+  get settings(): ComputeRecordSettings { return structuredClone(this.#record.settings); }
   get status(): "active" | "stopped" { return this.#record.status; }
   getCommand(id: string, options: GetCommandOptions = {}): Promise<CommandHandle> {
     return loadCommandHandle(this.#transport, this.id, id, options);
   }
-  async exec(command: string, options: CellExecOptions = {}): Promise<CommandResult> {
+  async exec(command: string, options: ComputeExecOptions = {}): Promise<CommandResult> {
     if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 64 * 1024)
       throw new PuteredError("Command must be nonempty and no larger than 64 KiB.", "INVALID_INPUT");
-    validateCellCommandOptions("exec", options as Record<string, unknown>);
+    validateComputeCommandOptions("exec", options as Record<string, unknown>);
     const stdinBase64 = encodeStaticStdin(options.stdin);
     const payload = inputContract(execPayloadSchema, omitUndefined({
       compute: options.compute,
@@ -291,9 +332,12 @@ export class Cell {
       payload.backend ?? this.#record.settings.backend,
       payload.isolation ?? this.#record.settings.isolation,
     );
+    const wirePayload = payload.backend === undefined
+      ? payload
+      : { ...payload, backend: toWireBackend(payload.backend) };
     const input = {
       command,
-      ...payload,
+      ...wirePayload,
       ...recoveryOptions(options),
     };
     const result = options.async || options.requestId !== undefined
@@ -301,13 +345,13 @@ export class Cell {
       : await this.#transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, options.signal);
     return commandResult(result, options.check ?? true);
   }
-  run(program: string, args: readonly string[] | undefined, options: CellRunOptions & { detached: true }): Promise<CommandHandle>;
-  run(program: string, args?: readonly string[], options?: CellRunOptions & { detached?: false | undefined }): Promise<CommandResult>;
-  run(program: string, args?: readonly string[], options?: CellRunOptions): Promise<CommandResult | CommandHandle>;
-  async run(program: string, args: readonly string[] = [], options: CellRunOptions = {}): Promise<CommandResult | CommandHandle> {
-    validateCellCommandOptions("run", options as Record<string, unknown>);
+  run(program: string, args: readonly string[] | undefined, options: ComputeRunOptions & { detached: true }): Promise<CommandHandle>;
+  run(program: string, args?: readonly string[], options?: ComputeRunOptions & { detached?: false | undefined }): Promise<CommandResult>;
+  run(program: string, args?: readonly string[], options?: ComputeRunOptions): Promise<CommandResult | CommandHandle>;
+  async run(program: string, args: readonly string[] = [], options: ComputeRunOptions = {}): Promise<CommandResult | CommandHandle> {
+    validateComputeCommandOptions("run", options as Record<string, unknown>);
     const stdinBase64 = encodeStaticStdin(options.stdin);
-    const command = inputContract(cellRunCommandSchema, omitUndefined({
+    const command = inputContract(computeRunCommandSchema, omitUndefined({
       program,
       args,
       cwd: options.cwd,
@@ -325,9 +369,12 @@ export class Cell {
       meta.backend ?? this.#record.settings.backend,
       meta.isolation ?? this.#record.settings.isolation,
     );
+    const wireMeta = meta.backend === undefined
+      ? meta
+      : { ...meta, backend: toWireBackend(meta.backend) };
     const input = {
       ...command,
-      ...meta,
+      ...wireMeta,
       ...recoveryOptions(options),
     };
     const interactive = options.detached === true || options.stdout !== undefined || options.stderr !== undefined;
@@ -342,7 +389,7 @@ export class Cell {
       : await this.#transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
     return commandResult(result, options.check ?? true);
   }
-  private async transition(action: "stop" | "resume", { signal }: Request): Promise<this> {
+  private async transition(action: "stop" | "resume", { signal }: ComputeRequestOptions): Promise<this> {
     const expectedStatus = action === "stop" ? "stopped" : "active";
     const response = await this.#transport.request(`/environments/${this.id}/${action}`, "POST", recordSchema, {}, signal);
     if (response.id !== this.id || response.status !== expectedStatus)
@@ -350,9 +397,9 @@ export class Cell {
     this.#record = response;
     return this;
   }
-  stop(options: Request = {}): Promise<this> { return this.transition("stop", options); }
-  resume(options: Request = {}): Promise<this> { return this.transition("resume", options); }
-  async delete(options: Request = {}): Promise<{ id: string; deleted: true }> {
+  stop(options: ComputeRequestOptions = {}): Promise<this> { return this.transition("stop", options); }
+  resume(options: ComputeRequestOptions = {}): Promise<this> { return this.transition("resume", options); }
+  async delete(options: ComputeRequestOptions = {}): Promise<{ id: string; deleted: true }> {
     const response = await this.#transport.request(`/environments/${this.id}`, "DELETE", deletedResponseSchema, undefined, options.signal);
     if (response.id !== this.id) throw new PuteredError("Environment deletion response mismatch.", "PROTOCOL_ERROR");
     return response;

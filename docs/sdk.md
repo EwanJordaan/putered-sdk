@@ -439,7 +439,7 @@ SDK requests send `X-Putered-SDK-Version`. Hosted compute rejects reported SDK v
 
 ## Workspace files (0.5)
 
-`env.files` (and `cell.files` on `@putered/sdk/celld`) operates directly on the environment's `/workspace` directory and requires a matching server revision. Paths may be relative to `/workspace` or absolute beneath it; parent traversal (`..`), symlinks, and special files are blocked, and write operations create missing parent directories automatically.
+`env.files` operates directly on the environment's `/workspace` directory and requires a matching server revision. Paths may be relative to `/workspace` or absolute beneath it; parent traversal (`..`), symlinks, and special files are blocked, and write operations create missing parent directories automatically.
 
 ```ts
 await env.files.writeMany({ 'src/a.ts': 'export const a = 1', 'README.md': 'Demo' });

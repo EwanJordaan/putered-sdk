@@ -22,10 +22,6 @@
     "zod": "4.6.7"
   },
   "exports": {
-    "./celld": {
-      "types": "./dist/client/celld.d.ts",
-      "import": "./dist/client/celld.js"
-    },
     ".": {
       "types": "./dist/client/sdk.d.ts",
       "import": "./dist/client/sdk.js"
