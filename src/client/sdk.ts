@@ -29,7 +29,6 @@ const backendSchema = z.enum(["auto", "isolate", "native"]);
 const wireBackendResponseSchema = z.enum(["auto", "isolate", "native", "celld"]).transform(
   (value): ComputeBackend => (value === "celld" ? "isolate" : value),
 );
-const isolationSchema = z.enum(["trusted", "sandbox"]);
 const timeoutSchema = z.int().min(1).max(300000);
 const envSchema = z.record(
   z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
@@ -67,7 +66,6 @@ const computeResponseSchema = z.union([
 const settingsInputSchema = z.strictObject({
   compute: computeInputSchema.optional(),
   backend: backendSchema.optional(),
-  isolation: isolationSchema.optional(),
   env: envSchema.optional(),
   timeoutMs: timeoutSchema.optional(),
 });
@@ -80,7 +78,6 @@ const createInputSchema = settingsInputSchema.extend({
 const settingsResponseSchema = z.looseObject({
   compute: computeResponseSchema.optional(),
   backend: wireBackendResponseSchema.optional(),
-  isolation: isolationSchema.optional(),
   env: envSchema.optional(),
   timeoutMs: timeoutSchema.optional(),
 });
@@ -103,7 +100,6 @@ const deletedResponseSchema = z.object({ id: idSchema, deleted: z.literal(true) 
 const commandMetaSchema = z.strictObject({
   compute: computeInputSchema.optional(),
   backend: backendSchema.optional(),
-  isolation: isolationSchema.optional(),
   timeoutMs: timeoutSchema.optional(),
   queueTimeoutMs: timeoutSchema.optional(),
 });
@@ -140,12 +136,10 @@ export type ComputeSpec =
   | { preset: ComputePreset }
   | { vcpu: number; memoryMiB: number };
 export type ComputeBackend = "auto" | "isolate" | "native";
-export type ComputeIsolation = "trusted" | "sandbox";
 
 export interface EnvironmentSettings {
   compute?: ComputeSpec;
   backend?: ComputeBackend;
-  isolation?: ComputeIsolation;
   env?: Readonly<Record<string, string>>;
   timeoutMs?: number;
 }
@@ -158,7 +152,6 @@ export interface CreateEnvironmentOptions extends EnvironmentSettings {
 export interface EnvironmentRecordSettings {
   compute?: ComputeSpec;
   backend?: ComputeBackend;
-  isolation?: ComputeIsolation;
   env?: Record<string, string>;
   timeoutMs?: number;
   [key: string]: unknown;
@@ -184,7 +177,6 @@ export type ExecResult = CommandResult;
 export interface ExecOptions {
   compute?: ComputeSpec;
   backend?: ComputeBackend;
-  isolation?: ComputeIsolation;
   cwd?: string;
   env?: Readonly<Record<string, string>>;
   stdin?: string | Uint8Array;
@@ -203,7 +195,7 @@ export interface RunOptions extends ExecOptions {
 }
 
 const execKeys = new Set([
-  "compute", "backend", "isolation", "cwd", "env", "stdin",
+  "compute", "backend", "cwd", "env", "stdin",
   "timeoutMs", "queueTimeoutMs", "async", "check", "requestId", "signal",
 ]);
 const runKeys = new Set([...execKeys, "stdout", "stderr", "detached"]);
@@ -352,7 +344,6 @@ export class Environment {
     const payload = parseInput(execPayloadSchema, omitUndefined({
       compute: options.compute,
       backend: options.backend,
-      isolation: options.isolation,
       cwd: options.cwd,
       env: options.env,
       stdinBase64,
@@ -388,7 +379,6 @@ export class Environment {
     const meta = parseInput(commandMetaSchema, omitUndefined({
       compute: options.compute,
       backend: options.backend,
-      isolation: options.isolation,
       timeoutMs: options.timeoutMs,
       queueTimeoutMs: options.queueTimeoutMs,
     }));
