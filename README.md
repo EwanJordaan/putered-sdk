@@ -18,7 +18,7 @@ Set `PUTERED_API_KEY` in your server environment (never in browser code):
 import { Putered } from '@putered/sdk';
 
 const client = new Putered({ defaults: { timeoutMs: 30_000 } });
-const env = await client.create({ name: 'demo', compute: 'small', isolation: 'sandbox' });
+const env = await client.create({ name: 'demo', compute: 'small' });
 
 await env.files.write('hello.txt', 'Hello from Putered');
 console.log((await env.exec('cat hello.txt')).stdout);
@@ -34,11 +34,11 @@ const environments = await client.list();
 
 ## Environments & compute
 
-- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `isolation`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `env.settings`.
+- **Flat defaults and creation:** `client.create()` accepts `id`, `name`, `compute`, `backend`, `env`, and `timeoutMs`. Provided fields override `defaults` (an `env` map replaces the default map rather than merging keys), and saved settings are readable via `env.settings`.
 - **Compute sizing:** pass `'auto'`, a preset (`'nano' | 'small' | 'medium' | 'large' | 'xlarge'`), `{ mode: 'auto' }`, `{ preset }`, or granular limits `{ vcpu, memoryMiB }` per environment or per command.
-- **Execution routing:** `backend` selects `'auto'` (default), `'isolate'`, or `'native'`. `isolation` selects `'sandbox'` or `'trusted'`.
-- **Commands, streaming, and lifecycle:** `env.exec()` and `env.run()` support per-command `compute`, `backend`, `isolation`, `cwd`, `env`, static `stdin` (string or `Uint8Array`), writable `stdout`/`stderr` streams, `detached: true` (`CommandHandle`), `requestId`, `env.getCommand()`, `env.stop()`, `env.resume()`, `env.delete()`, and `client.list()`.
-- **Hosted environments** require a compatible account and gateway. Hosted execution uses `sandbox` isolation with `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`. Direct servers also support `'trusted'` isolation, the `'isolate'` backend, and `'nano'`, `'large'`, and `'xlarge'` presets. Use `'trusted'` isolation only for trusted code.
+- **Execution routing:** all commands always execute inside OS-isolated sandboxes. `backend` selects `'auto'` (default), `'isolate'`, or `'native'`.
+- **Commands, streaming, and lifecycle:** `env.exec()` and `env.run()` support per-command `compute`, `backend`, `cwd`, `env`, static `stdin` (string or `Uint8Array`), writable `stdout`/`stderr` streams, `detached: true` (`CommandHandle`), `requestId`, `env.getCommand()`, `env.stop()`, `env.resume()`, `env.delete()`, and `client.list()`.
+- **Hosted environments** require a compatible account and gateway. Hosted execution supports `'auto'`, `'small'`, `'medium'`, or explicit hosted sizes such as `{ vcpu: 0.5, memoryMiB: 512 }`, with `'auto'`, `'isolate'`, or `'native'` backends. Direct servers also support `'nano'`, `'large'`, and `'xlarge'` presets.
 
 ## Workspace files
 

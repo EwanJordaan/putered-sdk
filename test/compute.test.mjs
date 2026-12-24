@@ -52,9 +52,9 @@ test('compute settings are flat, checked, translate isolate backend, and stay pr
   assert.equal(env.settings.compute, 'small');
   assert.equal(env.settings.backend, 'isolate');
   assert.ok(!JSON.stringify(env).includes('hidden-value'));
-  await assert.rejects(client.create({ isolation: 'sandbox', backend: 'isolate' }), { code: 'INVALID_INPUT' });
   await assert.rejects(client.create({ backend: 'celld' }), { code: 'INVALID_INPUT' });
   await assert.rejects(client.create({ settings: {} }), { code: 'INVALID_INPUT' });
+  await assert.rejects(client.create({ isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
   assert.throws(
     () => new Putered({ apiKey: 'z'.repeat(32), defaults: { isolation: 'sandbox', backend: 'isolate' } }),
     error => error.code === 'INVALID_INPUT',
@@ -172,7 +172,7 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
           engine: 'celld-ts',
           id: 'env_hybrid',
           status: 'active',
-          settings: { isolation: 'sandbox' },
+          settings: {},
         });
       }
       if (path.endsWith('/exec') || path.endsWith('/run')) {
@@ -197,12 +197,11 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
     },
   });
 
-  const env = await client.create({ isolation: 'sandbox' });
+  const env = await client.create();
 
   const execRes = await env.exec('cat', {
     compute: { preset: 'medium' },
     backend: 'isolate',
-    isolation: 'trusted',
     cwd: '/workspace/app',
     env: { NODE_ENV: 'test' },
     stdin: 'hello',
@@ -219,7 +218,6 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
     command: 'cat',
     compute: { preset: 'medium' },
     backend: 'celld',
-    isolation: 'trusted',
     cwd: '/workspace/app',
     env: { NODE_ENV: 'test' },
     stdinBase64: Buffer.from('hello').toString('base64'),
@@ -232,7 +230,6 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
   const runRes = await env.run('node', ['-e', 'console.log("ok")'], {
     compute: { vcpu: 1, memoryMiB: 1024 },
     backend: 'native',
-    isolation: 'sandbox',
     stdin: new Uint8Array([1, 2, 3]),
     stdout: sink,
     requestId: jobId,
@@ -242,14 +239,11 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
   assert.equal(Buffer.concat(streamed).toString('utf8'), 'ok\n');
 
   const countBefore = requests.length;
-  // isolate + sandbox rejected both explicitly and via environment default isolation
-  await assert.rejects(env.exec('pwd', { backend: 'isolate', isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.exec('pwd', { backend: 'isolate' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.run('node', [], { backend: 'isolate', isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.run('node', [], { backend: 'isolate' }), { code: 'INVALID_INPUT' });
-  // Internal backend name rejected on public API
-  await assert.rejects(env.exec('pwd', { backend: 'celld', isolation: 'trusted' }), { code: 'INVALID_INPUT' });
-  await assert.rejects(env.run('node', [], { backend: 'celld', isolation: 'trusted' }), { code: 'INVALID_INPUT' });
+  // Removed isolation option and internal backend names rejected on public API
+  await assert.rejects(env.exec('pwd', { isolation: 'sandbox' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(env.run('node', [], { isolation: 'trusted' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(env.exec('pwd', { backend: 'celld' }), { code: 'INVALID_INPUT' });
+  await assert.rejects(env.run('node', [], { backend: 'celld' }), { code: 'INVALID_INPUT' });
 
   // Legacy options rejected with clear INVALID_INPUT errors
   await assert.rejects(env.exec('pwd', { resources: { cpu: 1 } }), { code: 'INVALID_INPUT', message: /compute/ });
@@ -272,7 +266,7 @@ test('ComputeEnvironment.run accepts dotted and path native program names', asyn
       return Response.json({
         engine: 'celld-ts',
         id: 'env_native',
-        settings: { compute: 'small', backend: 'native', isolation: 'sandbox' },
+        settings: { compute: 'small', backend: 'native' },
         status: 'active',
       });
     }

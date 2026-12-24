@@ -15,7 +15,6 @@ const env: Environment = await client.create({
   id: "env_1",
   name: "demo",
   compute: { preset: "medium" },
-  isolation: "sandbox",
 });
 const envs: Environment[] = await client.list();
 const reconnected: Environment = await client.connect(env.id);
@@ -24,7 +23,6 @@ const isolateBackend: ComputeBackend = "isolate";
 const execRes = await env.exec("echo hi", {
   compute: { mode: "auto" },
   backend: "native",
-  isolation: "sandbox",
   cwd: "/workspace",
   env: { A: "1" },
   stdin: "hi",
@@ -56,6 +54,8 @@ await env.run("node", [], { sudo: true });
 await env.run("node", [], { detached: true, stdin: true });
 // @ts-expect-error Internal backend names are not accepted on the public SDK.
 await env.exec("pwd", { backend: "celld" });
+// @ts-expect-error Execution is always isolated; isolation option is removed.
+await env.exec("pwd", { isolation: "sandbox" });
 
 // Plugin authoring types remain supported via @putered/sdk/plugins.
 const demoPlugin = definePlugin({
