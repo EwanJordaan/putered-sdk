@@ -70,7 +70,7 @@ const env = await putered.environments.create({
 
 Important persistence rules:
 
-- Read the active policy with `env.persistence`. The legacy `settings.saveScope` field is no longer accepted.
+- Read the active policy with `env.persistence`.
 - Calling `exec()` or `run()` resumes a stopped environment automatically, so explicit `env.resume()` is optional.
 - Finish or cancel active commands and close terminals before calling `env.stop()`; busy environments return `CONFLICT`.
 - Persistence restores files, not running processes or RAM. Synthetic mounts (`/proc`, `/dev`, `/sys`, `/run`, `/tmp`, `/var/tmp`) are excluded.
