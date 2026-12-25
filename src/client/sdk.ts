@@ -8,6 +8,7 @@ import {
 } from "./commands.js";
 import { asyncExecution } from "./execution.js";
 import { EnvironmentFiles } from "./files.js";
+import { ForegroundRunTracker } from "./interrupts.js";
 import { execResultSchema } from "./responses.js";
 import { Transport } from "./transport.js";
 
@@ -169,6 +170,8 @@ export interface PuteredOptions {
   apiKey?: string;
   defaults?: EnvironmentSettings;
   fetch?: typeof fetch;
+  /** Cancel active foreground runs on process SIGINT/SIGTERM (default true). */
+  cancelOnInterrupt?: boolean;
 }
 
 export type RequestOptions = { signal?: AbortSignal };
@@ -269,18 +272,24 @@ function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
 export class Putered {
   readonly #transport: Transport;
   readonly #defaults: EnvironmentSettings;
+  readonly #foreground: ForegroundRunTracker;
   constructor(options: PuteredOptions = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options))
       throw new PuteredError("Invalid Putered client options.", "INVALID_INPUT");
     if ((options as { baseUrl?: unknown }).baseUrl !== undefined)
       throw new PuteredError("Custom Putered base URL is not supported.", "INVALID_INPUT");
+    if (options.cancelOnInterrupt !== undefined && typeof options.cancelOnInterrupt !== "boolean")
+      throw new PuteredError("cancelOnInterrupt must be a boolean.", "INVALID_INPUT");
     const apiKey = options.apiKey ?? process.env.PUTERED_API_KEY;
     if (typeof apiKey !== "string" || apiKey.length < 32)
       throw new PuteredError("A valid Putered API key is required.", "INVALID_INPUT");
     const defaults = omitUndefined(parseInput(settingsInputSchema, options.defaults ?? {}));
     this.#defaults = defaults;
     this.#transport = new Transport(apiKey, options.fetch ?? fetch);
+    this.#foreground = new ForegroundRunTracker(options.cancelOnInterrupt ?? true);
   }
+  /** Cancels and awaits termination requests for all active foreground runs on this client. */
+  cancelActiveRuns(): Promise<void> { return this.#foreground.cancelAll(); }
   async create(options: CreateEnvironmentOptions = {}, { signal }: RequestOptions = {}): Promise<Environment> {
     const { id: requestedId, name: requestedName, ...overrides } = parseInput(createInputSchema, options);
     const selected = { ...this.#defaults, ...omitUndefined(overrides) };
@@ -305,28 +314,30 @@ export class Putered {
       if (canonical(expected) !== canonical(actual))
         throw new PuteredError(`Server did not preserve ${key}.`, "PROTOCOL_ERROR");
     }
-    return new Environment(this.#transport, response);
+    return new Environment(this.#transport, response, this.#foreground);
   }
   async connect(environmentId: string, { signal }: RequestOptions = {}): Promise<Environment> {
     const key = parseInput(idSchema, environmentId);
     const response = await this.#transport.request(`/environments/${key}`, "GET", recordSchema, undefined, signal);
     if (response.id !== key) throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
-    return new Environment(this.#transport, response);
+    return new Environment(this.#transport, response, this.#foreground);
   }
   async list({ signal }: RequestOptions = {}): Promise<Environment[]> {
     const records = await this.#transport.request(`/environments?engine=${WIRE_ENGINE}`, "GET", listResponseSchema, undefined, signal);
-    return records.map(item => new Environment(this.#transport, item));
+    return records.map(item => new Environment(this.#transport, item, this.#foreground));
   }
 }
 
 export class Environment {
   #record: EnvironmentRecord;
   readonly #transport: Transport;
+  readonly #foreground: ForegroundRunTracker;
   readonly id: string;
   readonly files: EnvironmentFiles;
-  constructor(transport: Transport, info: EnvironmentRecord) {
+  constructor(transport: Transport, info: EnvironmentRecord, foreground = new ForegroundRunTracker(true)) {
     this.#record = info;
     this.#transport = transport;
+    this.#foreground = foreground;
     this.id = info.id;
     this.files = new EnvironmentFiles(transport, info.id);
   }
@@ -358,9 +369,11 @@ export class Environment {
       ...wirePayload,
       ...recoveryOptions(options),
     };
-    const result = options.async || options.requestId !== undefined
-      ? await asyncExecution(this.#transport, this.id, input, options.signal, "exec", true)
-      : await this.#transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, options.signal);
+    const result = await this.#foreground.run(options.signal, (signal) =>
+      options.async || options.requestId !== undefined
+        ? asyncExecution(this.#transport, this.id, input, signal, "exec", true)
+        : this.#transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, signal),
+    );
     return commandResult(result, options.check ?? true);
   }
   run(program: string, args: readonly string[] | undefined, options: RunOptions & { detached: true }): Promise<CommandHandle>;
@@ -390,16 +403,23 @@ export class Environment {
       ...wireMeta,
       ...recoveryOptions(options),
     };
-    const interactive = options.detached === true || options.stdout !== undefined || options.stderr !== undefined;
-    if (interactive) {
-      const handle = await startDetachedCommand(this.#transport, this.id, input, options);
-      if (options.detached) return handle;
-      const result = await pipeCommand(handle, options);
+    if (options.detached === true) {
+      return startDetachedCommand(this.#transport, this.id, input, options);
+    }
+    const streamed = options.stdout !== undefined || options.stderr !== undefined;
+    if (streamed) {
+      const result = await this.#foreground.run(options.signal, async (signal) => {
+        const streamedOptions = { ...options, signal };
+        const handle = await startDetachedCommand(this.#transport, this.id, input, streamedOptions);
+        return pipeCommand(handle, streamedOptions);
+      });
       return commandResult(result, options.check ?? true);
     }
-    const result = options.async || options.requestId !== undefined
-      ? await asyncExecution(this.#transport, this.id, input, options.signal, "run", true)
-      : await this.#transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, options.signal);
+    const result = await this.#foreground.run(options.signal, (signal) =>
+      options.async || options.requestId !== undefined
+        ? asyncExecution(this.#transport, this.id, input, signal, "run", true)
+        : this.#transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, signal),
+    );
     return commandResult(result, options.check ?? true);
   }
   private async transition(action: "stop" | "resume", { signal }: RequestOptions): Promise<this> {

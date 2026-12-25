@@ -4,6 +4,7 @@ import { PuteredError } from "../errors.js";
 import { execResultSchema } from "./responses.js";
 import { parseWireError, type Transport } from "./transport.js";
 import { commandJobBaseSchema, commandTicketSchema, registerCommandTicket, snapshotSchema } from "./commands.js";
+import { CANCEL_REQUEST_TIMEOUT_MS, cancelSignalFromReason } from "./interrupts.js";
 
 const asyncSubmissionResponseSchema = z.union([commandTicketSchema, execResultSchema]);
 
@@ -17,9 +18,20 @@ export async function asyncExecution(transport: Transport, environmentId: string
   if ("stdout" in accepted) return accepted;
   const commandPath = registerCommandTicket(transport, environmentId, accepted, input.requestId);
   let cancelCommand: (() => void) | undefined;
+  let cancelPromise: Promise<void> | undefined;
   if (cancelOnAbort && signal) {
     cancelCommand = () => {
-      void transport.request(`${commandPath}/signal`, "POST", snapshotSchema, { signal: "SIGKILL" })
+      if (cancelPromise) return;
+      const cancelSignal = "program" in input && input.program === "git"
+        ? "SIGKILL"
+        : cancelSignalFromReason(signal.reason);
+      cancelPromise = transport.request(
+        `${commandPath}/signal`,
+        "POST",
+        snapshotSchema,
+        { signal: cancelSignal },
+        AbortSignal.timeout(CANCEL_REQUEST_TIMEOUT_MS),
+      )
         .then(snapshot => {
           if (snapshot.id !== accepted.jobId || snapshot.environmentId !== environmentId)
             throw new PuteredError("Command result identity mismatch.", "PROTOCOL_ERROR");
@@ -52,6 +64,10 @@ export async function asyncExecution(transport: Transport, environmentId: string
       await delay(1000, undefined, { signal: pollingSignal });
     }
   } catch (error) {
+    if (signal?.aborted) {
+      cancelCommand?.();
+      await cancelPromise;
+    }
     const code = signal?.aborted ? "CANCELLED" : deadline.aborted ? "TIMEOUT" : error instanceof PuteredError ? error.code : "NETWORK_ERROR";
     throw new PuteredError(`${error instanceof Error ? error.message : "Could not collect execution result."} Execution ID: ${accepted.jobId}. Inspect this execution before retrying; the command was not replayed.`,
       code, { environmentId, commandId: accepted.jobId, requestId: input.requestId, ...(error instanceof PuteredError && error.code === code ? { status: error.status } : {}), cause: error });

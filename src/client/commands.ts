@@ -5,6 +5,7 @@ import { PuteredError } from "../errors.js";
 import { parseWireError, type Transport } from "./transport.js";
 import { commandResult, CommandError, type CommandResult } from "./command-output.js";
 import { execResultSchema } from "./responses.js";
+import { CANCEL_REQUEST_TIMEOUT_MS, cancelSignalFromReason } from "./interrupts.js";
 
 export const commandJobBaseSchema = z.object({
   id: z.string().uuid(), environmentId: z.string(), state: z.enum(["running", "completed", "failed", "unknown"]),
@@ -82,6 +83,7 @@ export class CommandHandle {
   private inputQueue: Promise<void> = Promise.resolve();
   private logsActive = false;
   private abortCleanup?: () => void;
+  private cancelPromise?: Promise<void>;
   private outputPump?: Promise<void>;
   private outputPumpController?: AbortController;
   private polling?: { controller: AbortController; done: Promise<void>; readers: number };
@@ -103,6 +105,15 @@ export class CommandHandle {
     this.outputPumpController = controller;
   }
   setAbortCleanup(cleanup: () => void): void { this.abortCleanup = cleanup; }
+  requestCancel(signal: CommandSignal = "SIGTERM"): Promise<void> {
+    if (!this.cancelPromise) {
+      const effective: CommandSignal = this.program === "git" ? "SIGKILL" : signal;
+      this.cancelPromise = this.kill(effective, AbortSignal.timeout(CANCEL_REQUEST_TIMEOUT_MS))
+        .catch(() => undefined);
+    }
+    return this.cancelPromise;
+  }
+  awaitCancel(): Promise<void> { return this.cancelPromise ?? Promise.resolve(); }
   private finish(): void { this.abortCleanup?.(); this.abortCleanup = undefined; }
   async hasFinished(): Promise<boolean> {
     const { snapshot } = await this.snapshot(undefined, false, true);
@@ -182,6 +193,7 @@ export class CommandHandle {
           if (signal.aborted) abort();
         })]);
       } catch (error) {
+        if (signal?.aborted) await this.awaitCancel();
         if (error instanceof PuteredError)
           throw new PuteredError(error.message, error.code, {
             status: error.status,
@@ -269,11 +281,11 @@ export class CommandHandle {
       this.stdinOpen = stdinOpen;
     });
   }
-  async kill(signal: CommandSignal = "SIGTERM"): Promise<void> {
+  async kill(signal: CommandSignal = "SIGTERM", abortSignal?: AbortSignal): Promise<void> {
     if (!commandSignalSchema.safeParse(signal).success) throw new PuteredError("Unsupported command signal.", "INVALID_INPUT");
     if (this.program === "git" && signal !== "SIGKILL")
       throw new PuteredError("Direct Wasm Git only supports SIGKILL.", "CONFLICT");
-    const result = await this.transport.request(`${this.path}/signal`, "POST", snapshotSchema, { signal });
+    const result = await this.transport.request(`${this.path}/signal`, "POST", snapshotSchema, { signal }, abortSignal);
     if (result.id !== this.id || result.environmentId !== this.environmentId)
       throw new PuteredError("Command result identity mismatch.", "PROTOCOL_ERROR");
   }
@@ -340,14 +352,14 @@ export async function startDetachedCommand(
   let outputController: AbortController | undefined;
   if (options.signal) {
     if (options.signal.aborted) {
-      await handle.kill("SIGKILL").catch(() => undefined);
+      await handle.requestCancel(cancelSignalFromReason(options.signal.reason));
       throw new PuteredError("Command cancelled after submission.", "CANCELLED", {
         environmentId, commandId: ticket.jobId, requestId: options.requestId,
       });
     }
     const abort = () => {
       outputController?.abort(options.signal?.reason);
-      void handle.kill("SIGKILL").catch(() => undefined);
+      void handle.requestCancel(cancelSignalFromReason(options.signal?.reason));
     };
     options.signal.addEventListener("abort", abort, { once: true });
     handle.setAbortCleanup(() => options.signal?.removeEventListener("abort", abort));
@@ -362,7 +374,7 @@ export async function startDetachedCommand(
       .catch(error => {
         if (controller.signal.aborted) return;
         handle.recordOutputFailure(error);
-        return handle.kill("SIGKILL").catch(() => undefined);
+        return handle.requestCancel("SIGTERM");
       });
     handle.trackOutputPump(outputPump, controller);
   }
@@ -377,7 +389,14 @@ export async function pipeCommand(handle: CommandHandle, options: { stdin?: stri
     if (!handle.result) await handle.wait();
     return handle.result!;
   } catch (error) {
-    await handle.kill("SIGKILL").catch(() => undefined);
+    await handle.requestCancel(cancelSignalFromReason(options.signal?.reason));
+    if (options.signal?.aborted) {
+      throw new PuteredError(
+        error instanceof Error ? error.message : "Command cancelled.",
+        "CANCELLED",
+        { environmentId: handle.environmentId, commandId: handle.id, cause: error },
+      );
+    }
     throw error;
   }
 }
