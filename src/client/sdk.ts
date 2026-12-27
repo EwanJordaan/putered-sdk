@@ -111,21 +111,33 @@ const execPayloadSchema = commandMetaSchema.extend({
   stdinBase64: stdinBase64Schema,
 });
 
-const runCommandSchema = z.strictObject({
+const runPayloadSchema = execPayloadSchema.extend({
   program: z.string().min(1).max(256).refine(
     value => !value.includes("\0") && value.trim() === value,
     "Program must be a non-empty name or path without NUL.",
   ),
   args: z.array(z.string().refine(value => !value.includes("\0"), "Arguments must not contain NUL.")).max(4096).default([]),
-  cwd: cwdSchema,
-  env: envSchema.optional(),
-  stdinBase64: stdinBase64Schema,
 }).superRefine((value, context) => {
-  if (Buffer.byteLength(JSON.stringify({ program: value.program, args: value.args }), "utf8") > 65536)
+  let argChars = value.program.length;
+  for (let i = 0; i < value.args.length; i++) argChars += value.args[i].length;
+  const maxArgJsonBytes = argChars * 6 + value.args.length * 4 + 64;
+  if (maxArgJsonBytes > 65536 && Buffer.byteLength(JSON.stringify({ program: value.program, args: value.args }), "utf8") > 65536)
     context.addIssue({ code: "custom", message: "Program and arguments exceed 64 KiB." });
-  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 256 * 1024)
-    context.addIssue({ code: "custom", message: "Command input exceeds 256 KiB." });
-  if (value.stdinBase64 && Buffer.from(value.stdinBase64, "base64").byteLength > 64 * 1024)
+  const mightExceedTotal = maxArgJsonBytes > 256 * 1024 || value.env !== undefined ||
+    (value.stdinBase64 !== undefined && value.stdinBase64.length > 1024) ||
+    (value.cwd !== undefined && value.cwd.length > 1024);
+  if (mightExceedTotal) {
+    const commandBytes = Buffer.byteLength(JSON.stringify({
+      program: value.program,
+      args: value.args,
+      ...(value.cwd !== undefined ? { cwd: value.cwd } : {}),
+      ...(value.env !== undefined ? { env: value.env } : {}),
+      ...(value.stdinBase64 !== undefined ? { stdinBase64: value.stdinBase64 } : {}),
+    }), "utf8");
+    if (commandBytes > 256 * 1024)
+      context.addIssue({ code: "custom", message: "Command input exceeds 256 KiB." });
+  }
+  if (value.stdinBase64 && value.stdinBase64.length > 87380 && Buffer.from(value.stdinBase64, "base64").byteLength > 64 * 1024)
     context.addIssue({ code: "custom", message: "Command stdin exceeds 64 KiB." });
 });
 
@@ -216,7 +228,11 @@ function parseInput<S extends z.ZodType>(schema: S, value: unknown): z.output<S>
 }
 
 function omitUndefined<T extends Record<string, unknown>>(value: T): Partial<T> {
-  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
+  const result: Record<string, unknown> = {};
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && value[key] !== undefined) result[key] = value[key];
+  }
+  return result as Partial<T>;
 }
 
 function normalizeCompute(value: unknown): unknown {
@@ -235,8 +251,11 @@ function validateCommandOptions(method: "exec" | "run", options: Record<string, 
   if ("sudo" in options)
     throw new PuteredError("sudo is not supported.", "INVALID_INPUT");
   const keys = method === "run" ? runKeys : execKeys;
-  const unknown = Object.keys(options).filter(key => !keys.has(key));
-  if (unknown.length)
+  let unknown: string[] | undefined;
+  for (const key in options) {
+    if (Object.hasOwn(options, key) && !keys.has(key)) (unknown ??= []).push(key);
+  }
+  if (unknown)
     throw new PuteredError(`Unsupported ${method} options: ${unknown.join(", ")}.`, "INVALID_INPUT");
   if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
     throw new PuteredError("signal must be an AbortSignal.", "INVALID_INPUT");
@@ -372,20 +391,18 @@ export class Environment {
   run(program: string, args?: readonly string[], options?: RunOptions): Promise<CommandResult | CommandHandle>;
   async run(program: string, args: readonly string[] = [], options: RunOptions = {}): Promise<CommandResult | CommandHandle> {
     validateCommandOptions("run", options as Record<string, unknown>);
-    const command = parseInput(runCommandSchema, omitUndefined({
+    const payload = parseInput(runPayloadSchema, omitUndefined({
       program,
       args,
       cwd: options.cwd,
       env: options.env,
       stdinBase64: encodeStaticStdin(options.stdin),
-    }));
-    const meta = parseInput(commandMetaSchema, omitUndefined({
       compute: options.compute,
       backend: options.backend,
       timeoutMs: options.timeoutMs,
       queueTimeoutMs: options.queueTimeoutMs,
     }));
-    const input = { ...command, ...meta, ...recoveryOptions(options) };
+    const input = { ...payload, ...recoveryOptions(options) };
     if (options.detached === true) return startDetachedCommand(this.#transport, this.id, input, options);
     if (options.stdout !== undefined || options.stderr !== undefined) {
       const result = await this.#foreground.run(options.signal, async (signal) => {

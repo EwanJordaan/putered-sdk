@@ -40,7 +40,8 @@ function checkSize(size: number, path: string, operation: string) {
   if (size > MAX_BYTES) throw new PuteredError("File or batch exceeds 4 MiB.", "FILE_TOO_LARGE", { path, operation });
 }
 function checkPath(path: string) {
-  if (typeof path !== "string" || !path || path.length > 4096 || path.includes("\0") || Buffer.from(path).toString() !== path)
+  if (typeof path !== "string" || !path || path.length > 4096 || path.includes("\0") ||
+    (/[\uD800-\uDFFF]/.test(path) && Buffer.from(path).toString() !== path))
     throw new PuteredError("Expected a non-empty workspace path.", "INVALID_INPUT");
 }
 function normalizeTreePath(value: string): string {
@@ -100,24 +101,39 @@ export class EnvironmentFiles {
         checkSize(declared, path, "read");
       }
     }
-    async function* chunks() {
-      let size = 0;
-      const reader = body.getReader();
-      try {
-        for (;;) {
-          signal?.throwIfAborted();
-          const { value, done } = await reader.read();
-          if (done) break;
-          checkSize(size += value.byteLength, path, "read");
-          yield value;
-        }
-      } finally { await reader.cancel().catch(() => undefined); }
+    if (format === "stream") {
+      return Readable.from((async function* () {
+        let size = 0;
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            signal?.throwIfAborted();
+            const { value, done } = await reader.read();
+            if (done) break;
+            checkSize(size += value.byteLength, path, "read");
+            yield value;
+          }
+        } finally { await reader.cancel().catch(() => undefined); }
+      })(), { objectMode: false, signal });
     }
-    if (format === "stream") return Readable.from(chunks(), { objectMode: false, signal });
-    const parts: Uint8Array[] = [];
+    const reader = body.getReader();
+    let first: Uint8Array | undefined;
+    let parts: Uint8Array[] | undefined;
     let size = 0;
-    for await (const chunk of chunks()) { parts.push(chunk); size += chunk.byteLength; }
-    const result = parts.length === 1 ? toBuffer(parts[0]) : Buffer.concat(parts, size);
+    let finished = false;
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const { value, done } = await reader.read();
+        if (done) { finished = true; break; }
+        checkSize(size += value.byteLength, path, "read");
+        if (first === undefined) first = value;
+        else (parts ??= [first]).push(value);
+      }
+    } finally {
+      if (!finished) await reader.cancel().catch(() => undefined);
+    }
+    const result = parts ? Buffer.concat(parts, size) : first ? toBuffer(first) : Buffer.alloc(0);
     return format === "bytes" ? result : result.toString("utf8");
   }
   private async send(op: "write" | "append", path: string, content: FileContent, options: Options) {
