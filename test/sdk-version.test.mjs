@@ -14,7 +14,7 @@ test('SDK identifies its installed version on JSON, upload and download requests
     return Response.json({});
   });
   await transport.request('/tools', 'GET', z.object({}));
-  await transport.upload('/assets', z.object({}), (async function* () { yield Buffer.from('x'); })(), 'application/octet-stream', 1);
+  await transport.putFile('/environments/env_1/fs/write?path=a.txt', z.object({}), Buffer.from('x'));
   await transport.download('/presets/test/archive');
   assert.equal(seen.length, 3);
   for (const headers of seen) assert.equal(headers['X-Putered-SDK-Version'], version);

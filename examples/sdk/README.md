@@ -51,10 +51,6 @@ Run a file with `npm run example -- <file>`. Set the listed variables first.
 | [04-python-data.ts](04-python-data.ts) | Write JSON, process it in Python and read the saved result. | None | Deletes its own environment. |
 | [05-parallel-jobs.ts](05-parallel-jobs.ts) | Three independent jobs with per-job cleanup and failure reporting. | None | Deletes its own environments. |
 | [06-async-command.ts](06-async-command.ts) | Submit once and let the SDK poll for the completed command. | None | Deletes on success; keeps the environment if the outcome is uncertain. |
-| [07-capture-and-restore.ts](07-capture-and-restore.ts) | Capture workspace files and create a new environment from the snapshot. | None | One snapshot; deletes both environments on success. |
-| [08-upload-image.ts](08-upload-image.ts) | Upload an OCI archive with progress and create an environment from it. | `PUTERED_IMAGE_FILE` | One uploaded image and one environment. |
-| [09-download-snapshot.ts](09-download-snapshot.ts) | List snapshots and download one with checksum verification. | `PUTERED_SNAPSHOT_ID`, `PUTERED_DOWNLOAD_FILE` | A local archive; no new server resources. |
-| [10-terminal-session.ts](10-terminal-session.ts) | Read PTY output, preserve the cursor, send a command and exit. | `PUTERED_ENVIRONMENT_ID` | Keeps the existing environment. |
 | [11-delete-environment.ts](11-delete-environment.ts) | Permanently delete an environment with an explicit confirmation. | `PUTERED_ENVIRONMENT_ID`, `PUTERED_CONFIRM_DELETE` set to that same ID | Deletes the chosen environment. |
 | [12-stream-and-detach.ts](12-stream-and-detach.ts) | Set cwd/env, pipe stdin and stdout, then collect a detached command by ID. | None | Deletes its environment. |
 

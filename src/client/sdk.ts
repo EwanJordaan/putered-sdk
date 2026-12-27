@@ -219,10 +219,6 @@ function omitUndefined<T extends Record<string, unknown>>(value: T): Partial<T> 
   return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
 }
 
-function toWireBackend(backend: ComputeBackend | undefined): "auto" | "celld" | "native" | undefined {
-  return backend === "isolate" ? "celld" : backend;
-}
-
 function normalizeCompute(value: unknown): unknown {
   if (value === "auto" || (typeof value === "object" && value !== null && (value as { mode?: unknown }).mode === "auto"))
     return "auto";
@@ -293,14 +289,11 @@ export class Putered {
   async create(options: CreateEnvironmentOptions = {}, { signal }: RequestOptions = {}): Promise<Environment> {
     const { id: requestedId, name: requestedName, ...overrides } = parseInput(createInputSchema, options);
     const selected = { ...this.#defaults, ...omitUndefined(overrides) };
-    const wireSettings = selected.backend === undefined
-      ? selected
-      : { ...selected, backend: toWireBackend(selected.backend) };
     const response = await this.#transport.request("/environments", "POST", recordSchema, {
       engine: WIRE_ENGINE,
       ...(requestedId ? { id: requestedId } : {}),
       ...(requestedName ? { name: requestedName } : {}),
-      settings: wireSettings,
+      settings: selected,
     }, signal);
     if (requestedId && response.id !== requestedId)
       throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
@@ -347,47 +340,44 @@ export class Environment {
   getCommand(id: string, options: GetCommandOptions = {}): Promise<CommandHandle> {
     return loadCommandHandle(this.#transport, this.id, id, options);
   }
+  private async executeCommand(
+    endpoint: "exec" | "run",
+    input: ({ command: string; requestId?: string } | { program: string; args: string[]; requestId?: string }) & Record<string, unknown>,
+    options: ExecOptions,
+  ): Promise<CommandResult> {
+    const result = await this.#foreground.run(options.signal, (signal) =>
+      options.async || options.requestId !== undefined
+        ? asyncExecution(this.#transport, this.id, input, signal, endpoint, true)
+        : this.#transport.request(`/environments/${this.id}/${endpoint}`, "POST", execResultSchema, input, signal),
+    );
+    return commandResult(result, options.check ?? true);
+  }
   async exec(command: string, options: ExecOptions = {}): Promise<CommandResult> {
     if (typeof command !== "string" || !command.trim() || Buffer.byteLength(command) > 64 * 1024)
       throw new PuteredError("Command must be nonempty and no larger than 64 KiB.", "INVALID_INPUT");
     validateCommandOptions("exec", options as Record<string, unknown>);
-    const stdinBase64 = encodeStaticStdin(options.stdin);
     const payload = parseInput(execPayloadSchema, omitUndefined({
       compute: options.compute,
       backend: options.backend,
       cwd: options.cwd,
       env: options.env,
-      stdinBase64,
+      stdinBase64: encodeStaticStdin(options.stdin),
       timeoutMs: options.timeoutMs,
       queueTimeoutMs: options.queueTimeoutMs,
     }));
-    const wirePayload = payload.backend === undefined
-      ? payload
-      : { ...payload, backend: toWireBackend(payload.backend) };
-    const input = {
-      command,
-      ...wirePayload,
-      ...recoveryOptions(options),
-    };
-    const result = await this.#foreground.run(options.signal, (signal) =>
-      options.async || options.requestId !== undefined
-        ? asyncExecution(this.#transport, this.id, input, signal, "exec", true)
-        : this.#transport.request(`/environments/${this.id}/exec`, "POST", execResultSchema, input, signal),
-    );
-    return commandResult(result, options.check ?? true);
+    return this.executeCommand("exec", { command, ...payload, ...recoveryOptions(options) }, options);
   }
   run(program: string, args: readonly string[] | undefined, options: RunOptions & { detached: true }): Promise<CommandHandle>;
   run(program: string, args?: readonly string[], options?: RunOptions & { detached?: false | undefined }): Promise<CommandResult>;
   run(program: string, args?: readonly string[], options?: RunOptions): Promise<CommandResult | CommandHandle>;
   async run(program: string, args: readonly string[] = [], options: RunOptions = {}): Promise<CommandResult | CommandHandle> {
     validateCommandOptions("run", options as Record<string, unknown>);
-    const stdinBase64 = encodeStaticStdin(options.stdin);
     const command = parseInput(runCommandSchema, omitUndefined({
       program,
       args,
       cwd: options.cwd,
       env: options.env,
-      stdinBase64,
+      stdinBase64: encodeStaticStdin(options.stdin),
     }));
     const meta = parseInput(commandMetaSchema, omitUndefined({
       compute: options.compute,
@@ -395,19 +385,9 @@ export class Environment {
       timeoutMs: options.timeoutMs,
       queueTimeoutMs: options.queueTimeoutMs,
     }));
-    const wireMeta = meta.backend === undefined
-      ? meta
-      : { ...meta, backend: toWireBackend(meta.backend) };
-    const input = {
-      ...command,
-      ...wireMeta,
-      ...recoveryOptions(options),
-    };
-    if (options.detached === true) {
-      return startDetachedCommand(this.#transport, this.id, input, options);
-    }
-    const streamed = options.stdout !== undefined || options.stderr !== undefined;
-    if (streamed) {
+    const input = { ...command, ...meta, ...recoveryOptions(options) };
+    if (options.detached === true) return startDetachedCommand(this.#transport, this.id, input, options);
+    if (options.stdout !== undefined || options.stderr !== undefined) {
       const result = await this.#foreground.run(options.signal, async (signal) => {
         const streamedOptions = { ...options, signal };
         const handle = await startDetachedCommand(this.#transport, this.id, input, streamedOptions);
@@ -415,12 +395,7 @@ export class Environment {
       });
       return commandResult(result, options.check ?? true);
     }
-    const result = await this.#foreground.run(options.signal, (signal) =>
-      options.async || options.requestId !== undefined
-        ? asyncExecution(this.#transport, this.id, input, signal, "run", true)
-        : this.#transport.request(`/environments/${this.id}/run`, "POST", execResultSchema, input, signal),
-    );
-    return commandResult(result, options.check ?? true);
+    return this.executeCommand("run", input, options);
   }
   private async transition(action: "stop" | "resume", { signal }: RequestOptions): Promise<this> {
     const expectedStatus = action === "stop" ? "stopped" : "active";

@@ -10,7 +10,6 @@ const unknownSchema = z.unknown();
 
 export class Transport {
   private readonly commandPaths = new Map<string, string>();
-  get accountApi() { return this.#apiKey.startsWith('pk_live_'); }
   readonly #apiKey: string;
   constructor(apiKey: string, private readonly fetcher: typeof fetch) { this.#apiKey = apiKey; }
   rememberCommandPath(environmentId: string, commandId: string, path: string): void {
@@ -20,20 +19,14 @@ export class Transport {
     if (this.commandPaths.size > 256) this.commandPaths.delete(this.commandPaths.keys().next().value!);
   }
   commandPath(environmentId: string, commandId: string): string {
-    const known = this.commandPaths.get(`${environmentId}:${commandId}`);
-    if (known) return known;
-    return `/execution-jobs/${commandId}`;
+    return this.commandPaths.get(`${environmentId}:${commandId}`) ?? `/execution-jobs/${commandId}`;
   }
   async request<S extends z.ZodType>(path: string, method: string, schema: S,
-    input?: unknown, signal?: AbortSignal, bytes?: Uint8Array): Promise<z.output<S>> {
-    const body = bytes
-      ? (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
-          ? bytes.buffer : bytes.slice().buffer)
-      : input === undefined ? undefined : encodeJson(input);
+    input?: unknown, signal?: AbortSignal): Promise<z.output<S>> {
     return this.parse(await this.send(path, {
       method, signal,
-      headers: { "Content-Type": bytes ? "application/octet-stream" : "application/json" },
-      ...(body === undefined ? {} : { body }),
+      headers: { "Content-Type": "application/json" },
+      ...(input === undefined ? {} : { body: encodeJson(input) }),
     }), schema, signal);
   }
   async submitCommand<S extends z.ZodType>(environmentId: string, endpoint: "exec" | "run", schema: S,
@@ -46,13 +39,6 @@ export class Transport {
           requestId: input.requestId, environmentId });
       throw error;
     }
-  }
-  async upload<S extends z.ZodType>(path: string, schema: S, body: AsyncIterable<Uint8Array>,
-    contentType: string, contentLength: number, signal?: AbortSignal): Promise<z.output<S>> {
-    return this.parse(await this.send(path, {
-      method: "POST", signal, headers: { "Content-Type": contentType, "Content-Length": String(contentLength) },
-      body: body as unknown as BodyInit, duplex: "half",
-    } as RequestInit), schema, signal);
   }
   async putFile<S extends z.ZodType>(path: string, schema: S, data: Uint8Array | AsyncIterable<Uint8Array>, signal?: AbortSignal) {
     return this.parse(await this.send(path, {

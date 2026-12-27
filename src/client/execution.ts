@@ -22,14 +22,11 @@ export async function asyncExecution(transport: Transport, environmentId: string
   if (cancelOnAbort && signal) {
     cancelCommand = () => {
       if (cancelPromise) return;
-      const cancelSignal = "program" in input && input.program === "git"
-        ? "SIGKILL"
-        : cancelSignalFromReason(signal.reason);
       cancelPromise = transport.request(
         `${commandPath}/signal`,
         "POST",
         snapshotSchema,
-        { signal: cancelSignal },
+        { signal: cancelSignalFromReason(signal.reason) },
         AbortSignal.timeout(CANCEL_REQUEST_TIMEOUT_MS),
       )
         .then(snapshot => {

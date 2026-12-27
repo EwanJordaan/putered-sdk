@@ -23,5 +23,4 @@ The app prints the word count, tool ID, and environment ID. Reconnect to the
 saved files later with `environments.connect(id)`. The generated plugin files
 are build output; rebuild after changing `word-count.ts`.
 
-See the [SDK guide](../../docs/sdk.md), [SDK and HTTP API contract](../../docs/api-contract.md),
-and [stored assets example](../stored-assets/README.md).
+See the [SDK guide](../../docs/sdk.md) and [SDK and HTTP API contract](../../docs/api-contract.md).

@@ -100,34 +100,23 @@ export class EnvironmentFiles {
         checkSize(declared, path, "read");
       }
     }
-    if (format === "stream") {
-      async function* chunks() {
-        let size = 0;
-        const reader = body.getReader();
-        try {
-          for (;;) {
-            signal?.throwIfAborted();
-            const { value, done } = await reader.read();
-            if (done) break;
-            checkSize(size += value.byteLength, path, "read");
-            yield value;
-          }
-        } finally { await reader.cancel().catch(() => undefined); }
-      }
-      return Readable.from(chunks(), { objectMode: false, signal });
+    async function* chunks() {
+      let size = 0;
+      const reader = body.getReader();
+      try {
+        for (;;) {
+          signal?.throwIfAborted();
+          const { value, done } = await reader.read();
+          if (done) break;
+          checkSize(size += value.byteLength, path, "read");
+          yield value;
+        }
+      } finally { await reader.cancel().catch(() => undefined); }
     }
+    if (format === "stream") return Readable.from(chunks(), { objectMode: false, signal });
     const parts: Uint8Array[] = [];
     let size = 0;
-    const reader = body.getReader();
-    try {
-      for (;;) {
-        signal?.throwIfAborted();
-        const { value, done } = await reader.read();
-        if (done) break;
-        checkSize(size += value.byteLength, path, "read");
-        parts.push(value);
-      }
-    } finally { await reader.cancel().catch(() => undefined); }
+    for await (const chunk of chunks()) { parts.push(chunk); size += chunk.byteLength; }
     const result = parts.length === 1 ? toBuffer(parts[0]) : Buffer.concat(parts, size);
     return format === "bytes" ? result : result.toString("utf8");
   }

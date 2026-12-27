@@ -14,7 +14,7 @@ const execResult = {
   durableSeq: 12,
   isolateId: 'iso_123',
   execution: {
-    tier: 'celld',
+    tier: 'isolate',
     computeMode: 'preset',
     preset: 'medium',
     reservedVcpu: 1,
@@ -27,7 +27,7 @@ const execResult = {
   },
 };
 
-test('compute settings are flat, checked, translate isolate backend, and stay private when logged', async () => {
+test('compute settings are flat, checked, send isolate backend natively, and stay private when logged', async () => {
   let calls = 0;
   const client = new Putered({
     apiKey: 'z'.repeat(32),
@@ -40,7 +40,7 @@ test('compute settings are flat, checked, translate isolate backend, and stay pr
         name: 'test',
         settings: {
           compute: 'small',
-          backend: 'celld',
+          backend: 'isolate',
           timeoutMs: 500,
           env: { SECRET: 'hidden-value' },
         },
@@ -158,7 +158,7 @@ test('create/connect/list/stop/resume handle undefined defaults, optional id, 12
   await assert.rejects(client.create({ name: 'x'.repeat(129) }), { code: 'INVALID_INPUT' });
 });
 
-test('ComputeEnvironment.exec and run support hybrid options, normalize isolate tier, and reject invalid/legacy options', async () => {
+test('ComputeEnvironment.exec and run send isolate natively and reject invalid/legacy options', async () => {
   const requests = [];
   const jobId = '6ab8dedc-1c8b-4eed-ae76-c0a9a462bb11';
   const client = new Putered({
@@ -217,7 +217,7 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
   assert.deepEqual(requests.at(-1).body, {
     command: 'cat',
     compute: { preset: 'medium' },
-    backend: 'celld',
+    backend: 'isolate',
     cwd: '/workspace/app',
     env: { NODE_ENV: 'test' },
     stdinBase64: Buffer.from('hello').toString('base64'),
@@ -255,6 +255,36 @@ test('ComputeEnvironment.exec and run support hybrid options, normalize isolate 
   await assert.rejects(env.exec('pwd', { stdin: Readable.from(['x']) }), { code: 'INVALID_INPUT', message: /static/i });
 
   assert.equal(requests.length, countBefore);
+});
+
+test('SDK sends backend: isolate on run() and normalizes legacy celld server responses during rollout', async () => {
+  const sent = [];
+  const client = new Putered({
+    apiKey: 'z'.repeat(32),
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      sent.push({ path, body });
+      if (path.endsWith('/environments')) {
+        return Response.json({
+          engine: 'celld-ts',
+          id: 'env_rollout',
+          status: 'active',
+          settings: { backend: 'celld' },
+        });
+      }
+      if (path.endsWith('/environments/env_rollout/run')) {
+        return Response.json({ ...execResult, execution: { ...execResult.execution, tier: 'celld' } });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    },
+  });
+  const env = await client.create({ backend: 'isolate' });
+  assert.equal(sent[0].body.settings.backend, 'isolate');
+  assert.equal(env.settings.backend, 'isolate');
+  const res = await env.run('js', ['-e', '1'], { backend: 'isolate' });
+  assert.equal(sent[1].body.backend, 'isolate');
+  assert.equal(res.execution?.tier, 'isolate');
 });
 
 test('ComputeEnvironment.run accepts dotted and path native program names', async () => {
