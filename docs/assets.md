@@ -73,8 +73,6 @@ const env = await putered.environments.create({ tools: [saved] });
 const { output } = await env.tools.call(saved, 'run', {});
 ```
 
-See the [runnable Cargo example](../examples/stored-assets/README.md) for a complete project.
-
 ### Execution semantics & constraints
 
 - **Direct invocation:** `ctx.exec(asset, entrypoint, args, { cwd, env, stdin })` passes arguments directly without a shell. `stdin` accepts a string or `Uint8Array`; results return `{ stdout, stderr, stdoutBase64, exitCode }` (use `stdoutBase64` for binary output).

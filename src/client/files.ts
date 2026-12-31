@@ -40,7 +40,8 @@ function checkSize(size: number, path: string, operation: string) {
   if (size > MAX_BYTES) throw new PuteredError("File or batch exceeds 4 MiB.", "FILE_TOO_LARGE", { path, operation });
 }
 function checkPath(path: string) {
-  if (typeof path !== "string" || !path || path.length > 4096 || path.includes("\0") || Buffer.from(path).toString() !== path)
+  if (typeof path !== "string" || !path || path.length > 4096 || path.includes("\0") ||
+    (/[\uD800-\uDFFF]/.test(path) && Buffer.from(path).toString() !== path))
     throw new PuteredError("Expected a non-empty workspace path.", "INVALID_INPUT");
 }
 function normalizeTreePath(value: string): string {
@@ -101,7 +102,7 @@ export class EnvironmentFiles {
       }
     }
     if (format === "stream") {
-      async function* chunks() {
+      return Readable.from((async function* () {
         let size = 0;
         const reader = body.getReader();
         try {
@@ -113,22 +114,26 @@ export class EnvironmentFiles {
             yield value;
           }
         } finally { await reader.cancel().catch(() => undefined); }
-      }
-      return Readable.from(chunks(), { objectMode: false, signal });
+      })(), { objectMode: false, signal });
     }
-    const parts: Uint8Array[] = [];
-    let size = 0;
     const reader = body.getReader();
+    let first: Uint8Array | undefined;
+    let parts: Uint8Array[] | undefined;
+    let size = 0;
+    let finished = false;
     try {
       for (;;) {
         signal?.throwIfAborted();
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) { finished = true; break; }
         checkSize(size += value.byteLength, path, "read");
-        parts.push(value);
+        if (first === undefined) first = value;
+        else (parts ??= [first]).push(value);
       }
-    } finally { await reader.cancel().catch(() => undefined); }
-    const result = parts.length === 1 ? toBuffer(parts[0]) : Buffer.concat(parts, size);
+    } finally {
+      if (!finished) await reader.cancel().catch(() => undefined);
+    }
+    const result = parts ? Buffer.concat(parts, size) : first ? toBuffer(first) : Buffer.alloc(0);
     return format === "bytes" ? result : result.toString("utf8");
   }
   private async send(op: "write" | "append", path: string, content: FileContent, options: Options) {

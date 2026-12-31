@@ -10,9 +10,8 @@ const unknownSchema = z.unknown();
 
 export class Transport {
   private readonly commandPaths = new Map<string, string>();
-  get accountApi() { return this.#apiKey.startsWith('pk_live_'); }
-  readonly #apiKey: string;
-  constructor(apiKey: string, private readonly fetcher: typeof fetch) { this.#apiKey = apiKey; }
+  readonly #auth: string;
+  constructor(apiKey: string, private readonly fetcher: typeof fetch) { this.#auth = `Bearer ${apiKey}`; }
   rememberCommandPath(environmentId: string, commandId: string, path: string): void {
     const key = `${environmentId}:${commandId}`;
     this.commandPaths.delete(key);
@@ -20,20 +19,14 @@ export class Transport {
     if (this.commandPaths.size > 256) this.commandPaths.delete(this.commandPaths.keys().next().value!);
   }
   commandPath(environmentId: string, commandId: string): string {
-    const known = this.commandPaths.get(`${environmentId}:${commandId}`);
-    if (known) return known;
-    return `/execution-jobs/${commandId}`;
+    return this.commandPaths.get(`${environmentId}:${commandId}`) ?? `/execution-jobs/${commandId}`;
   }
   async request<S extends z.ZodType>(path: string, method: string, schema: S,
-    input?: unknown, signal?: AbortSignal, bytes?: Uint8Array): Promise<z.output<S>> {
-    const body = bytes
-      ? (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
-          ? bytes.buffer : bytes.slice().buffer)
-      : input === undefined ? undefined : encodeJson(input);
+    input?: unknown, signal?: AbortSignal): Promise<z.output<S>> {
     return this.parse(await this.send(path, {
       method, signal,
-      headers: { "Content-Type": bytes ? "application/octet-stream" : "application/json" },
-      ...(body === undefined ? {} : { body }),
+      headers: { "Content-Type": "application/json", "X-Putered-SDK-Version": sdkVersion, Authorization: this.#auth },
+      ...(input === undefined ? {} : { body: encodeJson(input) }),
     }), schema, signal);
   }
   async submitCommand<S extends z.ZodType>(environmentId: string, endpoint: "exec" | "run", schema: S,
@@ -47,30 +40,26 @@ export class Transport {
       throw error;
     }
   }
-  async upload<S extends z.ZodType>(path: string, schema: S, body: AsyncIterable<Uint8Array>,
-    contentType: string, contentLength: number, signal?: AbortSignal): Promise<z.output<S>> {
-    return this.parse(await this.send(path, {
-      method: "POST", signal, headers: { "Content-Type": contentType, "Content-Length": String(contentLength) },
-      body: body as unknown as BodyInit, duplex: "half",
-    } as RequestInit), schema, signal);
-  }
   async putFile<S extends z.ZodType>(path: string, schema: S, data: Uint8Array | AsyncIterable<Uint8Array>, signal?: AbortSignal) {
     return this.parse(await this.send(path, {
-      method: "PUT", signal, headers: { "Content-Type": "application/octet-stream" },
+      method: "PUT", signal,
+      headers: { "Content-Type": "application/octet-stream", "X-Putered-SDK-Version": sdkVersion, Authorization: this.#auth },
       body: data as BodyInit, duplex: "half",
     } as RequestInit), schema, signal);
   }
   async download(path: string, signal?: AbortSignal): Promise<Response> {
-    const response = await this.send(path, { method: "GET", signal });
+    const response = await this.send(path, {
+      method: "GET", signal,
+      headers: { "X-Putered-SDK-Version": sdkVersion, Authorization: this.#auth },
+    });
     if (!response.ok) await this.parse(response, unknownSchema, signal);
     return response;
   }
   private async send(path: string, init: RequestInit): Promise<Response> {
+    init.redirect = "manual";
     let response: Response;
-    try { response = await this.fetcher(`${HOSTED_COMPUTE_BASE_URL}/v1${path}`, {
-      ...init, redirect: "manual",
-      headers: { ...init.headers, "X-Putered-SDK-Version": sdkVersion, Authorization: `Bearer ${this.#apiKey}` },
-    }); } catch (error) {
+    try { response = await this.fetcher(`${HOSTED_COMPUTE_BASE_URL}/v1${path}`, init); }
+    catch (error) {
       throw new PuteredError(init.signal?.aborted ? "Request cancelled; execution may have partial side effects." : "Could not reach Putered; do not retry execution blindly.",
         init.signal?.aborted ? "CANCELLED" : "NETWORK_ERROR", { cause: error });
     }
@@ -86,10 +75,11 @@ export class Transport {
       response.ok ? {} : { status: response.status });
     const chunks: Uint8Array[] = [];
     let size = 0;
+    let finished = false;
     try {
       for (;;) {
         const next = await reader.read();
-        if (next.done) break;
+        if (next.done) { finished = true; break; }
         size += next.value.byteLength;
         // A valid byte can require six JSON escape bytes plus base64/text copies.
         if (size > MAX_BYTES * 8) throw new PuteredError("Putered response exceeds limit.", "PAYLOAD_TOO_LARGE");
@@ -99,14 +89,16 @@ export class Transport {
       if (error instanceof PuteredError) throw error;
       throw new PuteredError(signal?.aborted ? "Request cancelled." : "Could not read the Putered response.",
         signal?.aborted ? "CANCELLED" : "NETWORK_ERROR", { cause: error });
-    } finally { await reader.cancel().catch(() => undefined); }
+    } finally {
+      if (!finished) await reader.cancel().catch(() => undefined);
+    }
     let value: unknown;
-    const payload = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    const payload = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
     try { value = JSON.parse(UTF8_DECODER.decode(payload)); }
     catch (error) { throw new PuteredError(`Invalid JSON response from Putered (HTTP ${response.status}); execution was not retried.`,
       response.ok ? "PROTOCOL_ERROR" : codeForStatus(response.status), { cause: error, ...(response.ok ? {} : { status: response.status }) }); }
     if (!response.ok) throw parseWireError(value, "Putered request failed.", response.status);
-    try { return await schema.parseAsync(value); }
+    try { return schema.parse(value); }
     catch (error) { throw new PuteredError("Putered response does not match its contract.", "PROTOCOL_ERROR", { cause: error }); }
   }
 }

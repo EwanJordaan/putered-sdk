@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
-import { Readable, type Writable } from "node:stream";
+import type { Writable } from "node:stream";
 import { PuteredError } from "../errors.js";
 import { parseWireError, type Transport } from "./transport.js";
 import { commandResult, CommandError, type CommandResult } from "./command-output.js";
@@ -77,7 +77,6 @@ export class CommandHandle {
   private nextInputSequence = 0;
   private stdinOpen?: boolean;
   private _result?: CommandResult;
-  private inputFailure?: unknown;
   private outputFailure?: unknown;
   private lostOutputHistory = false;
   private inputQueue: Promise<void> = Promise.resolve();
@@ -88,7 +87,7 @@ export class CommandHandle {
   private outputPumpController?: AbortController;
   private polling?: { controller: AbortController; done: Promise<void>; readers: number };
   constructor(private readonly transport: Transport, readonly environmentId: string, id: string, private readonly path: string,
-    private readonly program?: string, historyLost = false, nextInputSequence = 0, stdinOpen?: boolean, cursor = 0) {
+    historyLost = false, nextInputSequence = 0, stdinOpen?: boolean, cursor = 0) {
     this.id = id;
     this.cursor = cursor;
     this.lostOutputHistory = historyLost;
@@ -98,7 +97,6 @@ export class CommandHandle {
   /** Byte offset after the last yielded output frame. */
   get outputCursor(): number { return this.cursor; }
   get result(): CommandResult | undefined { return this._result; }
-  recordInputFailure(error: unknown): void { this.inputFailure = error; }
   recordOutputFailure(error: unknown): void { this.outputFailure = error; }
   trackOutputPump(pump: Promise<void>, controller?: AbortController): void {
     this.outputPump = pump;
@@ -107,8 +105,7 @@ export class CommandHandle {
   setAbortCleanup(cleanup: () => void): void { this.abortCleanup = cleanup; }
   requestCancel(signal: CommandSignal = "SIGTERM"): Promise<void> {
     if (!this.cancelPromise) {
-      const effective: CommandSignal = this.program === "git" ? "SIGKILL" : signal;
-      this.cancelPromise = this.kill(effective, AbortSignal.timeout(CANCEL_REQUEST_TIMEOUT_MS))
+      this.cancelPromise = this.kill(signal, AbortSignal.timeout(CANCEL_REQUEST_TIMEOUT_MS))
         .catch(() => undefined);
     }
     return this.cancelPromise;
@@ -213,7 +210,6 @@ export class CommandHandle {
         }
       }
     }
-    if (this.inputFailure !== undefined) throw this.inputFailure;
     if (this.outputFailure !== undefined) throw this.outputFailure;
     const result = this._result!;
     if ((options.check ?? true) && result.exitCode !== 0) throw new CommandError(result);
@@ -246,7 +242,6 @@ export class CommandHandle {
       }
     }
     signal.throwIfAborted();
-    if (this.inputFailure !== undefined) throw this.inputFailure;
     if (this.outputFailure !== undefined) throw this.outputFailure;
     while (!this._result) {
       const { snapshot: value } = await this.snapshot(signal, false, true);
@@ -283,8 +278,6 @@ export class CommandHandle {
   }
   async kill(signal: CommandSignal = "SIGTERM", abortSignal?: AbortSignal): Promise<void> {
     if (!commandSignalSchema.safeParse(signal).success) throw new PuteredError("Unsupported command signal.", "INVALID_INPUT");
-    if (this.program === "git" && signal !== "SIGKILL")
-      throw new PuteredError("Direct Wasm Git only supports SIGKILL.", "CONFLICT");
     const result = await this.transport.request(`${this.path}/signal`, "POST", snapshotSchema, { signal }, abortSignal);
     if (result.id !== this.id || result.environmentId !== this.environmentId)
       throw new PuteredError("Command result identity mismatch.", "PROTOCOL_ERROR");
@@ -328,7 +321,7 @@ export async function loadCommandHandle(transport: Transport, environmentId: str
     throw new PuteredError("Command result identity mismatch.", "PROTOCOL_ERROR");
   decodeSnapshotOutput(value, cursor);
   transport.rememberCommandPath(environmentId, id, path);
-  return new CommandHandle(transport, environmentId, id, path, value.program, value.reset === true,
+  return new CommandHandle(transport, environmentId, id, path, value.reset === true,
     value.nextSequence ?? 0, value.stdinOpen, cursor);
 }
 
@@ -338,7 +331,6 @@ export async function startDetachedCommand(
   input: Record<string, unknown> & { requestId?: string },
   options: {
     detached?: boolean;
-    stdin?: string | Uint8Array | Readable | true;
     stdout?: Writable;
     stderr?: Writable;
     signal?: AbortSignal;
@@ -347,7 +339,7 @@ export async function startDetachedCommand(
 ): Promise<CommandHandle> {
   const ticket = await transport.submitCommand(environmentId, "run", commandTicketSchema, input, options.signal);
   const path = registerCommandTicket(transport, environmentId, ticket, input.requestId);
-  const handle = new CommandHandle(transport, environmentId, ticket.jobId, path, input.program as string,
+  const handle = new CommandHandle(transport, environmentId, ticket.jobId, path,
     false, 0, input.stdinOpen === true);
   let outputController: AbortController | undefined;
   if (options.signal) {
@@ -364,9 +356,6 @@ export async function startDetachedCommand(
     options.signal.addEventListener("abort", abort, { once: true });
     handle.setAbortCleanup(() => options.signal?.removeEventListener("abort", abort));
   }
-  if (options.detached && options.stdin instanceof Readable) {
-    void pumpCommandInput(handle, options.stdin).catch(error => handle.recordInputFailure(error));
-  }
   if (options.detached && (options.stdout || options.stderr)) {
     outputController = new AbortController();
     const controller = outputController;
@@ -381,11 +370,10 @@ export async function startDetachedCommand(
   return handle;
 }
 
-export async function pipeCommand(handle: CommandHandle, options: { stdin?: string | Uint8Array | Readable | true;
+export async function pipeCommand(handle: CommandHandle, options: {
   stdout?: Writable; stderr?: Writable; signal?: AbortSignal }): Promise<CommandResult> {
   try {
-    const input = options.stdin instanceof Readable ? pumpCommandInput(handle, options.stdin) : undefined;
-    await Promise.all([input, pumpCommandOutput(handle, options.stdout, options.stderr, options.signal)]);
+    await pumpCommandOutput(handle, options.stdout, options.stderr, options.signal);
     if (!handle.result) await handle.wait();
     return handle.result!;
   } catch (error) {
@@ -420,20 +408,5 @@ export async function pumpCommandOutput(handle: CommandHandle, stdout?: Writable
       try { sink.write(item.data, error => finish(error)); }
       catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
     });
-  }
-}
-
-export async function pumpCommandInput(handle: CommandHandle, input: Readable): Promise<void> {
-  try {
-    for await (const chunk of input.iterator({ destroyOnReturn: false })) {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      for (let offset = 0; offset < bytes.byteLength; offset += 32 * 1024)
-        await handle.writeStdin(bytes.subarray(offset, offset + 32 * 1024));
-    }
-    await handle.closeStdin();
-  } catch (error) {
-    if (await handle.hasFinished().catch(() => false)) return;
-    await handle.kill("SIGKILL").catch(() => undefined);
-    throw error;
   }
 }
