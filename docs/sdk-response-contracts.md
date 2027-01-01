@@ -4,7 +4,7 @@ Every HTTP response consumed by `src/client/` is validated at runtime against sc
 
 ## Operation coverage
 
-This audit covers all 18 public client operations:
+The following operations validate their responses at runtime.
 
 | SDK operation | Endpoint | Runtime checks |
 | --- | --- | --- |
@@ -14,7 +14,8 @@ This audit covers all 18 public client operations:
 | `environments.connect()` | `GET /v1/environments/{id}` | Record shape, matching ID, and compliance with the client's configured network policy. |
 | `environment.describe()` | *(cached)* | Returns a frozen copy of the validated create/connect record without a network call. |
 | `environment.exec()` | `POST /v1/environments/{id}/exec` | Output streams, exit code, canonical base64 agreement with UTF-8 `stdout`, byte bounds, nonnegative timings, and optional metrics. Nonzero exits are valid responses. |
-| `environment.delete()` | `DELETE /v1/environments/{id}` | Matching environment ID and `{ deleted: true }` acknowledgement. |
+| `client.deleteMany(ids)`, `client.deletionStatus(ids)` | `POST /v1/environments/delete-many`, `POST /v1/environments/deletion-status` | Matching IDs in order, exact count and supported per-ID statuses. |
+| `client.delete(id)`, `environment.delete()` | `DELETE /v1/environments/{id}` | Matching environment ID and `{ deleted: true }` acknowledgement. |
 | `environment.tools.call()` | `POST /v1/environments/{id}/tools/call` | Present output within JSON bounds, validated against the tool's declared output schema. |
 | `environment.capturePreset()` | `POST /v1/environments/{id}/preset` | Preset identity, name, source, originating environment ID, and capture scope. |
 | `assets.get()` | `GET /v1/assets/{id}` | Reference shape and requested ID; returned reference and entrypoints are frozen. |
