@@ -102,6 +102,34 @@ await env.delete();
 
 Deletion permanently removes the saved workspace and local environment state. Active executions must finish first. Captured presets and shared tool assets are independent resources and are not deleted.
 
+If the client restarted during cleanup, retry by ID with `await client.delete(id)`.
+This sends DELETE directly, even when `connect(id)` can no longer open the environment.
+
+### Queueing multiple deletions
+
+```ts
+const ids = [first.id, second.id];
+const results = await client.deleteMany(ids);
+for (const { id, status } of results) console.log(id, status);
+
+// Later, even after restarting the client
+const current = await client.deletionStatus(ids);
+```
+
+Each method sends one request for 1–50 distinct hosted IDs using an execution-capable
+key. Results follow input order. Save the IDs before submitting because environments
+awaiting deletion disappear from `client.list()`. You can safely submit the same IDs
+again if you lose the response.
+
+| Status | Meaning |
+| --- | --- |
+| `deleting` | Queued or in progress. The service processes batches on a five-minute schedule. |
+| `deleted` | Cleanup confirmed. |
+| `delete_failed` | Automatic retry is pending. You can also call `client.delete(id)`. |
+| `busy` | Skipped during submission. Retry after execution, billing settlement or snapshot work finishes. |
+| `active` | Status checks use this for environments with no deletion queued. |
+| `not_found` | The account has no matching environment. |
+
 ## Running commands
 
 ### Shell commands with `exec()`

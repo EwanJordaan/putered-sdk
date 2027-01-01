@@ -31,6 +31,8 @@ curl https://putered.com/api/compute/v1/environments \
 | `GET /environments/{id}` | — | `200 Environment` |
 | `PATCH /environments/{id}` | `{ env?, networkPolicy? }` (at least one required) | `200 Environment` |
 | `DELETE /environments/{id}` | — | `200 { id, deleted: true }` |
+| `POST /environments/delete-many` | `{ ids: string[] }` with 1–50 distinct hosted IDs | `202 [{ id, status }]` in request order. See [batch deletion](sdk.md#queueing-multiple-deletions). |
+| `POST /environments/deletion-status` | Same ID list | `200 [{ id, status }]` without scheduling work. |
 | `POST /environments/{id}/stop` | `{}` | `200 { id, stopped: true }` |
 | `POST /environments/{id}/resume` | `{}` | `200 Environment` |
 | `POST /environments/{id}/exec` | `{ command, resources?, queueTimeoutMs?, timeoutMs?, requestId? }` (`command` nonempty, ≤ 64 KiB; direct also accepts `metered`, `wait`) | `200 ExecutionResult` (or `202` ticket with `?async=1`) |

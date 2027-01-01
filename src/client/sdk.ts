@@ -283,6 +283,20 @@ function encodeStaticStdin(stdin?: string | Uint8Array): string | undefined {
   return bytes.toString("base64");
 }
 
+const deletionIds = z.array(z.string().regex(/^env_[a-zA-Z0-9_-]{1,60}$/)).min(1).max(50)
+  .refine(ids => new Set(ids).size === ids.length, "Duplicate environment IDs.");
+const deletionResults = z.array(z.object({
+  id: idSchema,
+  status: z.enum(["active", "busy", "deleting", "delete_failed", "deleted", "not_found"]),
+}));
+export type DeletionResult = z.output<typeof deletionResults>[number];
+
+async function deleteEnvironment(transport: Transport, id: string, signal?: AbortSignal) {
+  const response = await transport.request(`/environments/${id}`, "DELETE", deletedResponseSchema, undefined, signal);
+  if (response.id !== id) throw new PuteredError("Environment deletion response mismatch.", "PROTOCOL_ERROR");
+  return response;
+}
+
 /** Putered SDK client for persistent hybrid-compute environments. */
 export class Putered {
   readonly #transport: Transport;
@@ -334,6 +348,30 @@ export class Putered {
     if (response.id !== key) throw new PuteredError("Environment ID mismatch.", "PROTOCOL_ERROR");
     return new Environment(this.#transport, response, this.#foreground);
   }
+  /** Delete or retry by ID after losing the original environment handle. */
+  async delete(id: string, { signal }: RequestOptions = {}): Promise<{ id: string; deleted: true }> {
+    return deleteEnvironment(this.#transport, parseInput(idSchema, id), signal);
+  }
+
+  /** Queue up to 50 distinct hosted environments in one request. */
+  deleteMany(ids: readonly string[], { signal }: RequestOptions = {}): Promise<DeletionResult[]> {
+    return this.deletionBatch("delete-many", ids, signal);
+  }
+
+  /** Inspect the current lifecycle of each ID without queuing more work. */
+  deletionStatus(ids: readonly string[], { signal }: RequestOptions = {}): Promise<DeletionResult[]> {
+    return this.deletionBatch("deletion-status", ids, signal);
+  }
+
+  private async deletionBatch(action: "delete-many" | "deletion-status", input: readonly string[], signal?: AbortSignal) {
+    const ids = parseInput(deletionIds, input);
+    const results = await this.#transport.request(`/environments/${action}`, "POST", deletionResults, { ids }, signal);
+    if (results.length !== ids.length || results.some((result, i) => result.id !== ids[i] ||
+        result.status === (action === "delete-many" ? "active" : "busy")))
+      throw new PuteredError("Environment deletion batch response mismatch.", "PROTOCOL_ERROR");
+    return results;
+  }
+
   async list({ signal }: RequestOptions = {}): Promise<Environment[]> {
     const records = await this.#transport.request(`/environments?engine=${WIRE_ENGINE}`, "GET", listResponseSchema, undefined, signal);
     return records.map(item => new Environment(this.#transport, item, this.#foreground));
@@ -425,8 +463,6 @@ export class Environment {
   stop(options: RequestOptions = {}): Promise<this> { return this.transition("stop", options); }
   resume(options: RequestOptions = {}): Promise<this> { return this.transition("resume", options); }
   async delete(options: RequestOptions = {}): Promise<{ id: string; deleted: true }> {
-    const response = await this.#transport.request(`/environments/${this.id}`, "DELETE", deletedResponseSchema, undefined, options.signal);
-    if (response.id !== this.id) throw new PuteredError("Environment deletion response mismatch.", "PROTOCOL_ERROR");
-    return response;
+    return deleteEnvironment(this.#transport, this.id, options.signal);
   }
 }
